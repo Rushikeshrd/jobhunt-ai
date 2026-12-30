@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+media/*
+!media/.gitkeep
+
+__pycache__/
+*.py[cod]
+.venv/
+
+node_modules/
+dist/
+
+*.log
+.vscode/
+.idea/
+.DS_Store
