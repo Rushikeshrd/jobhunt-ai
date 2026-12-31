@@ -6,6 +6,7 @@ import Field from './Field'
 
 /** The user confirms the website, because companies with similar names are easily confused. */
 export default function CompanyWebsite({ job, data, onChange, ref }) {
+  const searchable = data.providers.length > 0
   const [editing, setEditing] = useState(!data.domain)
   const [value, setValue] = useState(data.domain || data.likely_domain)
   const [suggestions, setSuggestions] = useState(null)
@@ -43,14 +44,16 @@ export default function CompanyWebsite({ job, data, onChange, ref }) {
 
   return (
     <div className="p-5 text-sm">
-      {!data.provider && (
+      {!searchable && (
         <p className="mb-4 rounded-md bg-amber-50 px-3 py-2 text-amber-900">
-          Contact search is not set up. Add HUNTER_API_KEY to .env and restart the backend. You can still add contacts yourself.
+          Contact search is not set up. Add a provider key, such as HUNTER_API_KEY, to .env and restart the backend. You can
+          still add contacts yourself.
         </p>
       )}
-      {data.provider && (
+      {searchable && (
         <p className="mb-3 text-neutral-600">
-          Each {data.provider} search uses 1 or 2 credits. Repeating a search in the same month is free.
+          Searches use credits from {data.providers.map((provider) => provider.label).join(', then ')}.
+          {data.providers.length > 1 && ' The next one is tried when one fails, has no credits left or finds nobody.'}
         </p>
       )}
       {!editing ? (
@@ -95,7 +98,7 @@ export default function CompanyWebsite({ job, data, onChange, ref }) {
               <button type="submit" className="btn btn-primary" disabled={busy}>
                 Confirm website
               </button>
-              {data.provider && (
+              {searchable && (
                 <button
                   type="button"
                   className="btn"

@@ -1,19 +1,37 @@
 import logging
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+
+from urllib.parse import urlsplit
 
 from django.db import transaction
 from django.db.models import Q
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from apps.matching.services import match_collected_jobs
+from apps.applications.models import Application
+from apps.applications.services import set_status
+from apps.matching.services import match_collected_jobs, try_refresh_matches
 from integrations.job_sources import COLLECTORS
-from integrations.job_sources.base import SourceError
+from integrations.job_sources.base import JobPosting, SourceError
 
 from .models import Company, Job, JobSource
-from .normalize import contains_term, find_experience, normalize_company, url_hash
+from .normalize import contains_term, find_experience, normalize_company, on_site, site_url, url_hash
 
 logger = logging.getLogger(__name__)
+
+
+# Jobs the user saved, or that came from job alert emails. Their sources have no collector.
+MANUAL = "manual"
+SITES = {"linkedin.com": "LinkedIn", "naukri.com": "Naukri"}
+KEEP_SAVED_JOB = timedelta(days=45)
+
+# On a board too large to read in full, a missing job may still be open, so it is hidden after this time.
+KEEP_UNSEEN_JOB = timedelta(days=30)
+DETAILS_AT_ONCE = 4
+
+RECENT_DAYS = 30  # The default age limit; JobFilters.jsx has the same one.
 
 
 class CollectedTooRecently(Exception):
@@ -34,6 +52,26 @@ def collect_source(source, force=False):
 
     counts = Counter(created=0, updated=0, filtered=0, duplicates=0, failed=0, closed=0)
     seen, error = set(), ""
+    known = {}
+    if collector.detail_fields:
+        jobs = source.jobs.exclude(description="").only("external_id", "title", *collector.detail_fields)
+        known = {job.external_id: job for job in jobs}
+
+    def store(postings):
+        for posting, is_open in zip(postings, _complete(collector, postings, known)):
+            if not is_open:
+                seen.discard(posting.external_id)
+                continue
+            if collector.is_partial and not posting.expires_at:
+                posting.expires_at = now + KEEP_UNSEEN_JOB
+            try:
+                with transaction.atomic():
+                    counts[store_posting(source, posting, now, collector.is_complete)] += 1
+            except Exception:
+                logger.exception("Could not store job %s from %s", posting.external_id, source.slug)
+                counts["failed"] += 1
+
+    waiting = []
     try:
         for posting in collector.fetch():
             if posting.external_id in seen:
@@ -43,12 +81,11 @@ def collect_source(source, force=False):
                 counts["filtered"] += 1
                 seen.discard(posting.external_id)
                 continue
-            try:
-                with transaction.atomic():
-                    counts[_store(source, posting, now, collector.is_complete)] += 1
-            except Exception:
-                logger.exception("Could not store job %s from %s", posting.external_id, source.slug)
-                counts["failed"] += 1
+            waiting.append(posting)
+            if len(waiting) >= (DETAILS_AT_ONCE * 5 if collector.detail_fields else 1):
+                store(waiting)
+                waiting = []
+        store(waiting)
     except SourceError as exc:
         error = str(exc)
         logger.warning("Collection from %s failed: %s", source.slug, error)
@@ -57,7 +94,7 @@ def collect_source(source, force=False):
         logger.exception("Collection from %s failed", source.slug)
 
     counts["failed"] += collector.skipped
-    if not error and collector.is_complete and not collector.skipped:
+    if not error and collector.is_complete and not collector.is_partial and not collector.skipped:
         closed = source.jobs.filter(is_active=True).exclude(external_id__in=seen)
         counts["closed"] = closed.update(is_active=False, updated_at=now)
     close_expired_jobs()
@@ -71,6 +108,93 @@ def collect_source(source, force=False):
     source.save(update_fields=fields)
     match_collected_jobs(source)
     return source
+
+
+def _complete(collector, postings, known):
+    """Read the missing details of each job. Yields, in order, whether the job is still open."""
+
+    def complete(posting):
+        job = known.get(posting.external_id)
+        if not job or job.title != posting.title[:300]:
+            return collector.complete(posting)
+        for name in collector.detail_fields:
+            setattr(posting, name, getattr(job, name))
+        return True
+
+    if len(postings) < 2:
+        yield from map(complete, postings)
+        return
+    with ThreadPoolExecutor(DETAILS_AT_ONCE) as pool:
+        yield from pool.map(complete, postings)
+
+
+def manual_source(site=""):
+    """The source that holds jobs from one of SITES, or from anywhere else."""
+    source, _ = JobSource.objects.get_or_create(
+        slug=f"{MANUAL}-{site.split('.')[0]}" if site else MANUAL,
+        # Not active: there is nothing to collect.
+        defaults={"name": SITES.get(site, "Added by you"), "collector": MANUAL, "is_active": False},
+    )
+    return source
+
+
+@transaction.atomic
+def delete_source(source):
+    """Delete a source and its jobs. Jobs with an application, email or tailored resume are kept."""
+    in_use = (
+        Q(applications__isnull=False) | Q(outreach_emails__isnull=False) | Q(tailored_versions__isnull=False)
+    )
+    kept = list(source.jobs.filter(in_use).distinct())
+    if kept:
+        other, now = manual_source(), timezone.now()
+        for job in kept:
+            # From here on they are like jobs added by hand: nothing reports when they close.
+            job.source, job.external_id = other, job.url_hash
+            job.expires_at = job.expires_at or now + KEEP_SAVED_JOB
+            job.save(update_fields=["source", "external_id", "expires_at", "updated_at"])
+    source.jobs.all().delete()
+    source.delete()
+
+
+def save_job(user, *, url, title, company, location="", work_mode="", description=""):
+    """Store a job the user found elsewhere and track it as saved. Returns (job, created).
+
+    Saving the same link again corrects a job added by hand. A job collected from
+    a company's own board is left as it is.
+    """
+    url = site_url(url)
+    hashed = url_hash(url)
+    host = urlsplit(url).hostname
+    site = next((site for site in SITES if on_site(host, site)), "")
+    now = timezone.now()
+    with transaction.atomic():
+        source = manual_source(site)
+        known = Job.objects.filter(url_hash=hashed).first()
+        posting = JobPosting(
+            external_id=hashed,
+            title=title,
+            company=company,
+            url=url,
+            description=description,
+            location=location,
+            work_mode=work_mode,
+            posted_at=known.posted_at if known else None,
+            # Nothing reports when it closes, so it is hidden from All Jobs after a while.
+            expires_at=now + KEEP_SAVED_JOB,
+        )
+        store_posting(source, posting, now, is_direct=True)
+        job = Job.objects.get(url_hash=hashed)
+    try_refresh_matches(user, [job])
+    if not Application.objects.filter(owner=user, job=job).exists():
+        set_status(user, job, Application.Status.SAVED)
+    return job, known is None
+
+
+def posted_within(jobs, days):
+    """Jobs posted in the last `days` days. Without a posting date, the day it was added counts."""
+    return jobs.alias(listed_at=Coalesce("posted_at", "created_at")).filter(
+        listed_at__gte=timezone.now() - timedelta(days=days)
+    )
 
 
 def close_expired_jobs():
@@ -97,7 +221,7 @@ def _is_wanted(posting, config):
     )
 
 
-def _store(source, posting, now, is_direct):
+def store_posting(source, posting, now, is_direct):
     company, _ = Company.objects.get_or_create(
         normalized_name=normalize_company(posting.company), defaults={"name": posting.company[:200]}
     )

@@ -45,8 +45,8 @@ export default function JobRow({ job, onStatusChange }) {
               Tailor
             </Link>
           )}
-          <Link className="btn" to={`/jobs/${job.id}#contacts`} aria-label={`Contacts for ${job.title} at ${job.company}`}>
-            Contacts
+          <Link className="btn" to={`/jobs/${job.id}#contacts`} aria-label={`Contacts for ${job.title} at ${job.company}${job.contact_count ? `, ${job.contact_count} saved` : ''}`}>
+            Contacts{job.contact_count > 0 && ` (${job.contact_count})`}
           </Link>
           <a
             className="btn"

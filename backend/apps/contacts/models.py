@@ -16,8 +16,12 @@ class Contact(OwnedModel):
         INVALID = "invalid", "Invalid"
         NOT_FOUND = "not_found", "Not Found"
 
-    # Only these may be emailed.
-    SENDABLE_STATUSES = (VerificationStatus.VERIFIED, VerificationStatus.PUBLIC)
+    # Only these may be emailed. Unverified is allowed because checking costs credits; the user is warned first.
+    SENDABLE_STATUSES = (VerificationStatus.VERIFIED, VerificationStatus.PUBLIC, VerificationStatus.UNVERIFIED)
+
+    @property
+    def can_email(self):
+        return bool(self.email) and self.verification_status in self.SENDABLE_STATUSES
 
     company = models.ForeignKey("jobs.Company", on_delete=models.PROTECT, related_name="contacts")
     name = models.CharField(max_length=200, blank=True)
@@ -32,6 +36,7 @@ class Contact(OwnedModel):
     )
     status_note = models.CharField(max_length=300, blank=True, help_text="Why the contact has this status")
     discovered_at = models.DateTimeField()
+    bounced_at = models.DateTimeField(null=True, blank=True, help_text="When the user reported that an email bounced")
 
     class Meta:
         ordering = ["name"]

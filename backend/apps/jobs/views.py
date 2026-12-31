@@ -1,4 +1,5 @@
-from django.db.models import Count, F, OuterRef, Prefetch, Q, Subquery
+from django.db.models import Count, F, IntegerField, OuterRef, Prefetch, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.pagination import PageNumberPagination
@@ -7,9 +8,12 @@ from rest_framework.views import APIView
 
 from apps.applications.models import Application
 from apps.applications.services import remove_saved, set_status
+from apps.contacts.models import Contact
 from apps.matching.engine import place_names
 from apps.matching.models import JobMatch
+from integrations.gmail import GmailError
 
+from .alerts import import_alerts
 from .models import Job, JobSource
 from .serializers import (
     ApplicationStatusSerializer,
@@ -17,8 +21,9 @@ from .serializers import (
     JobFilterSerializer,
     JobListSerializer,
     JobSourceSerializer,
+    SaveJobSerializer,
 )
-from .services import CollectedTooRecently, close_expired_jobs, collect_source
+from .services import MANUAL, CollectedTooRecently, close_expired_jobs, collect_source, delete_source, posted_within, save_job
 
 
 class JobPagination(PageNumberPagination):
@@ -26,7 +31,14 @@ class JobPagination(PageNumberPagination):
 
 
 def jobs_for_user(user):
-    """Jobs with the user's matches, best score and application status."""
+    """Jobs with the user's matches, best score, application status and number of contacts at the company."""
+    contacts = (
+        Contact.objects.filter(owner=user, company=OuterRef("company"))
+        .order_by()
+        .values("company")
+        .annotate(total=Count("pk"))
+        .values("total")
+    )
     best = JobMatch.objects.filter(owner=user, job=OuterRef("pk"), is_recommended=True)
     application = Application.objects.filter(owner=user, job=OuterRef("pk"))
     matches = JobMatch.objects.filter(owner=user).select_related("resume").order_by("-is_recommended", "-score")
@@ -36,6 +48,7 @@ def jobs_for_user(user):
             best_score=Subquery(best.values("score")[:1]),
             application_status=Subquery(application.values("status")[:1]),
             application_id=Subquery(application.values("pk")[:1]),
+            contact_count=Coalesce(Subquery(contacts, output_field=IntegerField()), 0),
         )
         .prefetch_related(Prefetch("matches", queryset=matches, to_attr="user_matches"))
     )
@@ -66,6 +79,8 @@ def filter_jobs(jobs, filters):
     if (years := filters.get("max_experience")) is not None:
         # Jobs that do not state their experience stay visible.
         jobs = jobs.filter(Q(experience_min_years__isnull=True) | Q(experience_min_years__lte=years))
+    if days := filters.get("posted_within"):
+        jobs = posted_within(jobs, days)
     if min_score := filters.get("min_score"):
         jobs = jobs.filter(best_score__gte=min_score)
     if application_status := filters.get("status"):
@@ -76,7 +91,7 @@ def filter_jobs(jobs, filters):
 
 
 class JobListView(generics.ListAPIView):
-    """Open jobs with their best match. See JobFilterSerializer for the filters."""
+    """Open jobs with their best match (see JobFilterSerializer), and saving a job found elsewhere."""
 
     serializer_class = JobListSerializer
     pagination_class = JobPagination
@@ -88,6 +103,24 @@ class JobListView(generics.ListAPIView):
         close_expired_jobs()
         jobs = jobs_for_user(self.request.user).filter(is_active=True).defer("description")
         return filter_jobs(jobs, filters.validated_data)
+
+    def post(self, request):
+        serializer = SaveJobSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        job, created = save_job(request.user, **serializer.validated_data)
+        return Response(
+            {"id": job.pk, "created": created}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        )
+
+
+class ImportAlertsView(APIView):
+    """Add jobs from the LinkedIn alert emails in the connected Gmail."""
+
+    def post(self, request):
+        try:
+            return Response(import_alerts(request.user))
+        except GmailError as exc:
+            return Response({"error": {"message": str(exc), "details": None}}, status=status.HTTP_502_BAD_GATEWAY)
 
 
 class JobDetailView(generics.RetrieveAPIView):
@@ -115,13 +148,16 @@ class JobApplicationView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-def _sources():
-    return JobSource.objects.annotate(active_jobs=Count("jobs", filter=Q(jobs__is_active=True))).order_by("name")
+def _sources(sources=None):
+    """By default, sources that can be collected and changed. Saved jobs have sources of their own, with nothing to set."""
+    sources = JobSource.objects.exclude(collector=MANUAL) if sources is None else sources
+    return sources.annotate(active_jobs=Count("jobs", filter=Q(jobs__is_active=True))).order_by("name")
 
 
 class JobSourceListView(APIView):
     def get(self, request):
-        return Response(JobSourceSerializer(_sources(), many=True).data)
+        # Includes the sources of saved jobs, so jobs can be filtered by them.
+        return Response(JobSourceSerializer(_sources(JobSource.objects.all()), many=True).data)
 
     def post(self, request):
         serializer = JobSourceSerializer(data=request.data)
@@ -138,12 +174,16 @@ class JobSourceDetailView(APIView):
         serializer.save()
         return Response(serializer.data)
 
+    def delete(self, request, source_id):
+        delete_source(get_object_or_404(_sources(), pk=source_id))
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
 
 class CollectJobSourceView(APIView):
     """Collect one source now. Source failures are reported in last_error with status 200."""
 
     def post(self, request, source_id):
-        source = get_object_or_404(JobSource, pk=source_id, is_active=True)
+        source = get_object_or_404(_sources(), pk=source_id, is_active=True)
         try:
             collect_source(source)
         except CollectedTooRecently as exc:

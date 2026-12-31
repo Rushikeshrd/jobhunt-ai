@@ -49,7 +49,7 @@ class FakeGoogle:
     def __init__(self):
         self.sent, self.token, self.send_result = [], None, None
 
-    def __call__(self, url, data=None, **kwargs):
+    def __call__(self, url, data=None, params=None, **kwargs):
         if url == TOKEN_URL:
             if self.token is not None:  # An error response is falsy.
                 return self.token
@@ -58,6 +58,12 @@ class FakeGoogle:
                  "id_token": id_token("me@gmail.com")}
             )  # fmt: skip
         if url == SEND_URL:
+            self.metadata = None
+            if params["uploadType"] == "multipart":
+                kind = kwargs["headers"]["Content-Type"].encode()
+                parts = message_from_bytes(b"Content-Type: " + kind + b"\r\n\r\n" + data, policy=default).get_payload()
+                self.metadata = json.loads(parts[0].get_content() if parts[0].get_content_maintype() == "text" else parts[0].get_payload(decode=True))
+                data = parts[1].get_payload(0).as_bytes()
             self.sent.append(message_from_bytes(data, policy=default))
             if isinstance(self.send_result, Exception):
                 raise self.send_result
@@ -241,8 +247,8 @@ class OutreachTests(APITestCase):
 
     def test_unusable_contacts_are_refused(self):
         self.connect()
-        for status in ("unverified", "invalid"):
-            contact = self.make_contact("X Y", f"{status}@example.com", status=status)
+        for status, address in (("invalid", "wrong@example.com"), ("not_found", "")):
+            contact = self.make_contact("X Y", address, status=status)
             self.assertEqual(self.draft(contact).status_code, 400)
         elsewhere = make_job()
         response = self.client.post(self.url, {"job": str(elsewhere.pk), "contact": str(self.contact.pk)}, format="json")
@@ -252,6 +258,14 @@ class OutreachTests(APITestCase):
         self.contact.save()
         self.assertEqual(self.send(email).status_code, 400)
         self.assertEqual(self.google.sent, [])
+
+    def test_unverified_address_can_be_used_after_a_warning(self):
+        self.connect()
+        self.assertFalse(any("not verified" in warning for warning in self.draft().json()["warnings"]))
+        email = self.draft(self.make_contact("X Y", "guess@example.com", status="unverified")).json()
+        self.assertIn("not verified", email["warnings"][0])
+        self.assertEqual(self.send(email).json()["status"], "sent")
+        self.assertEqual(len(self.google.sent), 1)
 
     def test_failures(self):
         email = self.draft().json()
@@ -341,10 +355,99 @@ class OutreachTests(APITestCase):
             self.assertIn("GOOGLE_CLIENT_ID", self.send(email).json()["error_message"])
             self.assertIn("GROQ_API_KEY", str(self.client.post(f"{self.url}{email['id']}/suggest/").json()))
 
+    def sent_email(self, contact=None, days_ago=6):
+        email = self.send(self.draft(contact).json()).json()
+        OutreachEmail.objects.filter(pk=email["id"]).update(sent_at=timezone.now() - timedelta(days=days_ago))
+        return email
+
+    def follow_up(self, email):
+        return self.client.post(f"{self.url}{email['id']}/follow-up/")
+
+    def test_follow_up(self):
+        self.connect()
+        self.assertEqual(self.follow_up(self.draft().json()).status_code, 409)  # Not sent yet.
+        first = self.sent_email()
+        response = self.follow_up(first)
+        draft = response.json()
+        self.assertEqual((response.status_code, draft["subject"]), (201, f"Re: {first['subject']}"))
+        self.assertTrue(draft["body"].startswith("Hi Ravi,\n\nI wrote to you about the Django Developer role"))
+        self.assertIn("I wrote:\n> Hi Ravi,\n>\n> I am interested", draft["body"])
+        self.assertEqual((draft["warnings"], draft["attachment_filename"]), ([], "Asha CV.pdf"))
+        self.assertEqual(len(self.google.sent), 1)  # Only a draft.
+        again = self.follow_up(first)
+        self.assertEqual((again.status_code, again.json()["id"]), (200, draft["id"]))
+        # An ordinary new email does not reopen the follow-up.
+        self.assertFalse(self.draft().json()["is_follow_up"])
+
+        sent = self.send(draft).json()
+        self.assertEqual((sent["status"], sent["is_follow_up"], sent["can_follow_up"]), ("sent", True, True))
+        self.assertEqual(self.google.metadata, {"threadId": "gmail-1"})
+        message = self.google.sent[1]
+        self.assertEqual((message["To"], message["Subject"]), ("Ravi Sample <ravi@example.com>", draft["subject"]))
+        self.assertIsNone(message["In-Reply-To"])  # Reading was not allowed.
+        self.assertEqual(next(message.iter_attachments()).get_content(), b"%PDF original")
+        listed = {e["id"]: e for e in self.client.get(self.url).json()}
+        self.assertIsNotNone(listed[first["id"]]["followed_up_at"])
+
+        # Following up a follow-up stays in the first conversation, and warns about haste.
+        second = self.follow_up(sent).json()
+        self.assertEqual(OutreachEmail.objects.get(pk=second["id"]).follows_id, OutreachEmail.objects.get(pk=first["id"]).pk)
+        self.assertEqual(second["subject"], draft["subject"])
+        self.assertIn("today", second["warnings"][0])
+
+    def test_follow_up_replies_to_the_first_email_when_reading_is_allowed(self):
+        self.connect()
+        draft = self.follow_up(self.sent_email()).json()
+        GmailAccount.objects.update(can_read=True)
+        found = reply({"payload": {"headers": [{"name": "Message-Id", "value": "<first@mail.gmail.com>"}]}})
+        with patch("integrations.gmail.client.requests.get", return_value=found):
+            self.assertEqual(self.send(draft).json()["status"], "sent")
+        self.assertEqual(self.google.sent[1]["In-Reply-To"], "<first@mail.gmail.com>")
+        self.assertEqual(self.google.sent[1]["References"], "<first@mail.gmail.com>")
+
+    def test_follow_up_is_still_sent_when_details_are_missing(self):
+        self.connect()
+        draft = self.follow_up(self.sent_email()).json()
+        GmailAccount.objects.update(can_read=True)
+        with patch("integrations.gmail.client.requests.get", side_effect=requests.ConnectionError()):
+            self.assertEqual(self.send(draft).json()["status"], "sent")
+        # A deleted conversation is refused, so the email goes out on its own, once.
+        answers = [reply({}, 404), reply({"id": "new"})]
+        with patch(POST, side_effect=answers) as post:
+            from email.message import EmailMessage
+
+            self.assertEqual(GmailClient(**GOOGLE).send("token", EmailMessage(), "gone"), "new")
+        self.assertEqual([c.kwargs["params"]["uploadType"] for c in post.call_args_list], ["multipart", "media"])
+        with patch(POST, side_effect=[reply({}, 500)]), self.assertRaises(DeliveryUnknown):
+            GmailClient(**GOOGLE).send("token", EmailMessage(), "gone")
+
+    def test_follow_up_limits(self):
+        self.connect()
+        first = self.sent_email()
+        contacts = self.client.get(f"/api/jobs/{self.job.pk}/contacts/").json()["contacts"]
+        self.assertEqual(contacts[0]["last_email_id"], first["id"])
+        other = make_job(company=self.job.company)
+        self.assertIsNone(self.client.get(f"/api/jobs/{other.pk}/contacts/").json()["contacts"][0]["last_email_id"])
+        draft = self.follow_up(first).json()
+        self.assertEqual(self.client.post(f"{self.url}{draft['id']}/suggest/").status_code, 409)
+        self.client.delete(f"{self.url}{draft['id']}/")
+
+        self.contact.email = "new@example.com"
+        self.contact.save()
+        self.assertIn("changed", str(self.follow_up(first).json()))
+        self.contact.email = first["recipient_email"]
+        self.contact.save()
+        self.client.post(f"/api/contacts/{self.contact.pk}/bounced/")
+        self.assertEqual(self.follow_up(first).status_code, 400)
+        self.assertFalse(self.client.get(f"{self.url}{first['id']}/").json()["can_follow_up"])
+        self.contact.delete()
+        self.assertEqual(self.follow_up(first).status_code, 400)
+
     def test_other_users_emails_are_hidden(self):
         email = self.draft().json()
         OutreachEmail.objects.update(owner=User.objects.create(username="other"))
         self.assertEqual(self.client.get(self.url).json(), [])
         self.assertEqual(self.client.get(f"{self.url}{email['id']}/").status_code, 404)
         self.assertEqual(self.send(email).status_code, 404)
+        self.assertEqual(self.follow_up(email).status_code, 404)
         self.assertEqual(self.client.post("/api/gmail/", HTTP_ORIGIN="https://evil.example").status_code, 403)

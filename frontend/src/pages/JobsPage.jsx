@@ -1,10 +1,12 @@
+import { Plus } from 'lucide-react'
 import { useCallback, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 
 import CollectJobs from '../components/CollectJobs'
 import EmptyState from '../components/EmptyState'
 import ErrorState from '../components/ErrorState'
-import JobFilters, { FILTER_NAMES } from '../components/JobFilters'
+import ImportAlerts from '../components/ImportAlerts'
+import JobFilters, { DEFAULT_POSTED, FILTER_NAMES } from '../components/JobFilters'
 import JobRow from '../components/JobRow'
 import Skeleton from '../components/Skeleton'
 import useApi from '../hooks/useApi'
@@ -17,16 +19,34 @@ export default function JobsPage() {
   const [refresh, setRefresh] = useState(0)
   const sources = useApi(getJobSources)
   const applyFilters = (values) =>
-    setParams(Object.fromEntries(Object.entries(values).filter(([, value]) => value?.trim() && value !== 'match')))
+    setParams(
+      Object.fromEntries(
+        Object.entries(values).filter(
+          ([name, value]) => value?.trim() && value !== 'match' && !(name === 'posted_within' && value === DEFAULT_POSTED),
+        ),
+      ),
+    )
 
   return (
     <>
       <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <h1 className="text-xl font-semibold">All Jobs</h1>
-        {sources.data && <CollectJobs sources={sources.data} onDone={() => setRefresh((n) => n + 1)} />}
+        <div className="flex flex-wrap items-start gap-3">
+          <Link to="/jobs/new" className="btn">
+            <Plus size={16} aria-hidden="true" />
+            Save a job
+          </Link>
+          <ImportAlerts
+            onDone={() => {
+              sources.refresh()
+              setRefresh((n) => n + 1)
+            }}
+          />
+          {sources.data && <CollectJobs sources={sources.data} onDone={() => setRefresh((n) => n + 1)} />}
+        </div>
       </header>
       {sources.error && <ErrorState error={sources.error} onRetry={sources.retry} />}
-      {sources.data?.length === 0 && (
+      {sources.data && !sources.data.some((source) => source.collector !== 'manual') && (
         <p className="mb-6 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           You have no job sources yet.{' '}
           <Link to="/settings" className="underline">
@@ -51,7 +71,13 @@ export default function JobsPage() {
 
 function JobList({ params, setParams, filtered }) {
   const query = params.toString()
-  const load = useCallback((signal) => getJobs(new URLSearchParams(query), signal), [query])
+  const load = useCallback(
+    (signal) => {
+      const { posted_within: posted = DEFAULT_POSTED, ...rest } = Object.fromEntries(new URLSearchParams(query))
+      return getJobs(posted === 'any' ? rest : { ...rest, posted_within: posted }, signal)
+    },
+    [query],
+  )
   const { data, error, loading, retry } = useApi(load)
   const page = Number(params.get('page') ?? 1)
 
@@ -68,7 +94,9 @@ function JobList({ params, setParams, filtered }) {
     return filtered ? (
       <EmptyState title="No matching jobs">Remove or widen a filter to see more.</EmptyState>
     ) : (
-      <EmptyState title="No jobs yet">Use Collect jobs to fetch current openings from your sources.</EmptyState>
+      <EmptyState title="No recent jobs">
+        Use Collect jobs to fetch current openings from your sources, or set Posted to Any time to see older ones.
+      </EmptyState>
     )
   }
 

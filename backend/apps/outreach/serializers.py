@@ -1,7 +1,9 @@
 from rest_framework import serializers
 
+from apps.contacts.models import Contact
+
 from .models import OutreachEmail
-from .services import UNSENT, attached_content, attachment_options
+from .services import UNSENT, attached_content, attachment_options, follow_up_warnings
 from .writing import find_warnings
 
 
@@ -34,11 +36,27 @@ class SendSerializer(serializers.Serializer):
 
 class EmailListSerializer(serializers.ModelSerializer):
     job = serializers.SerializerMethodField()
+    is_follow_up = serializers.SerializerMethodField()
+    can_follow_up = serializers.SerializerMethodField()
+    # Only present on emails loaded by the views.
+    followed_up_at = serializers.DateTimeField(read_only=True)
 
     class Meta:
         model = OutreachEmail
         fields = ["id", "kind", "job", "recipient_name", "recipient_email", "subject", "attachment_filename", "status",
-                  "sent_at", "error_message", "created_at", "updated_at"]  # fmt: skip
+                  "sent_at", "error_message", "created_at", "updated_at", "is_follow_up", "can_follow_up", "followed_up_at"]  # fmt: skip
+
+    def get_is_follow_up(self, email):
+        return email.follows_id is not None
+
+    def get_can_follow_up(self, email):
+        contact = email.contact
+        return bool(
+            email.status == OutreachEmail.Status.SENT
+            and contact
+            and contact.can_email
+            and contact.email == email.recipient_email
+        )
 
     def get_job(self, email):
         return {"id": email.job_id, "title": email.job.title, "company": email.job.company.name}
@@ -62,7 +80,13 @@ class EmailDetailSerializer(EmailListSerializer):
         return attachment_options(email) if email.status in UNSENT else []
 
     def get_warnings(self, email):
-        return find_warnings(email, email.owner, attached_content(email)) if email.status in UNSENT else []
+        if email.status not in UNSENT:
+            return []
+        warnings = find_warnings(email, email.owner, attached_content(email))
+        contact = email.contact
+        if contact and contact.verification_status == Contact.VerificationStatus.UNVERIFIED:
+            warnings.insert(0, f"This address is not verified, so the email may bounce. {contact.status_note}".strip())
+        return (follow_up_warnings(email) if email.follows else []) + warnings
 
     def get_previous_emails(self, email):
         """Emails already sent to this address, so the user does not write twice by accident."""

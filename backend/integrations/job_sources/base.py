@@ -14,9 +14,27 @@ USER_AGENT = "job-collector/1.0"
 TIMEOUT = (5, 30)  # Seconds to connect, seconds between bytes.
 MAX_RESPONSE_BYTES = 25 * 1024 * 1024
 
+# Career sites want a country's name or its three-letter code.
+COUNTRIES = {
+    "IN": ("India", "IND"),
+    "US": ("United States", "USA"),
+    "GB": ("United Kingdom", "GBR"),
+    "CA": ("Canada", "CAN"),
+    "DE": ("Germany", "DEU"),
+    "IE": ("Ireland", "IRL"),
+    "NL": ("Netherlands", "NLD"),
+    "PL": ("Poland", "POL"),
+    "SG": ("Singapore", "SGP"),
+    "AU": ("Australia", "AUS"),
+}
+
 
 class SourceError(Exception):
     """A source could not be read. The message is safe to show to the user."""
+
+
+class NotFound(SourceError):
+    """The board or job does not exist."""
 
 
 @dataclass
@@ -45,10 +63,13 @@ class Collector:
     # Company boards list every open job, so a job that disappears is closed.
     # Search-based aggregators return only a sample, so absence means nothing.
     is_complete = True
+    # What complete() fills in. It is read once for each job, and again only if the title changes.
+    detail_fields = ()
 
     def __init__(self, config):
         self.config = config
         self.skipped = 0
+        self.is_partial = False  # Set when a board has too many jobs to read them all.
 
     def fetch(self):
         """Yield JobPosting objects. May raise SourceError part-way through."""
@@ -56,6 +77,17 @@ class Collector:
 
     def parse(self, item):
         raise NotImplementedError
+
+    def check(self):
+        """Raise SourceError if the configured board does not exist."""
+        next(iter(self.fetch()), None)
+
+    def complete(self, posting):
+        """Add details that need another request, for a job that passed the filters. False drops the job.
+
+        Several jobs may be completed at the same time, so changes to the collector need a lock.
+        """
+        return True
 
     def parse_all(self, items):
         if not isinstance(items, list):
@@ -71,18 +103,27 @@ class Collector:
                 yield posting
 
 
-def get_json(url, label, params=None, not_found=None):
+def country_name(code):
+    if code not in COUNTRIES:
+        raise SourceError(f"This source cannot search in {code}. Use one of {', '.join(COUNTRIES)}.")
+    return COUNTRIES[code][0]
+
+
+def get_json(url, label, params=None, not_found=None, body=None):
+    """Read JSON. With a body, the request is a POST."""
+    send, extra = (requests.get, {}) if body is None else (requests.post, {"json": body})
     try:
-        with requests.get(
+        with send(
             url,
+            **extra,
             params=params,
             timeout=TIMEOUT,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
             allow_redirects=False,
             stream=True,
         ) as response:
-            if response.status_code == 404 and not_found:
-                raise SourceError(not_found)
+            if response.status_code in (404, 422) and not_found:
+                raise NotFound(not_found)
             if response.status_code == 429:
                 raise SourceError(f"{label} is limiting requests. Try again later.")
             if response.status_code != 200:
@@ -115,6 +156,11 @@ class _TextExtractor(HTMLParser):
             self.hidden += 1
         elif tag in self.BLOCKS:
             self.parts.append("\n• " if tag == "li" else "\n")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag != "br":  # One line break, not two.
+            self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
         if tag in self.HIDDEN:

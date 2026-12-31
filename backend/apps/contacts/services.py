@@ -1,21 +1,31 @@
 import logging
 import re
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator, validate_email
 from django.db import transaction
+from django.db.models import F, Max, OuterRef, Q, Subquery
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from integrations.contact_discovery import ContactError, EmailOptOut, get_provider
+from apps.applications.models import Application
+from apps.jobs.models import Company, Job
+from apps.jobs.normalize import normalize_company
+from apps.matching.models import JobMatch
+from apps.outreach.models import OutreachEmail
+from integrations.contact_discovery import ContactError, EmailOptOut, get_providers
 
 from .models import Contact, ContactSearch
 
 logger = logging.getLogger(__name__)
 
 Status = Contact.VerificationStatus
-NOT_SET_UP = "Hunter is not set up. Add HUNTER_API_KEY to .env and restart the backend, or add a contact yourself."
+NOT_SET_UP = (
+    "Contact search is not set up. Add a provider's key, such as HUNTER_API_KEY, to .env and restart the backend, "
+    "or add a contact yourself."
+)
 
 # Job boards, social networks and mailbox services are never an employer's own website here.
 _SHARED_DOMAINS = {
@@ -53,31 +63,46 @@ def set_domain(user, company, value):
 
 
 def suggest_domains(company):
-    return [
-        {"name": item["name"], "domain": domain}
-        for item in _provider().suggest_domains(company.name)
-        if (domain := clean_domain(item["domain"]))
-    ]
+    def suggest(provider):
+        return [
+            {"name": item["name"], "domain": domain}
+            for item in provider.suggest_domains(company.name)
+            if (domain := clean_domain(item["domain"]))
+        ]
+
+    return _first_answer(suggest).value or []
 
 
-def search_contacts(user, company, contact_type):
-    """Look up contacts and store them. Returns the search record."""
-    provider = _provider()
+def search_contacts(user, company, contact_type, provider_key=""):
+    """Look up contacts with one provider, or with each in turn until one finds somebody, and store them.
+
+    Returns the search record and the reasons why any provider was passed over.
+    """
+    _providers(provider_key)
     if not company.domain:
         raise ValidationError({"domain": ["Confirm the company's website first."]})
     domain = company.domain
-    found = [contact for contact in provider.search(domain, contact_type) if _is_email(contact.email)]
+    answer = _first_answer(
+        lambda provider: [contact for contact in provider.search(domain, contact_type) if _is_email(contact.email)],
+        provider_key,
+    )
+    found = answer.value or []
     now = timezone.now()
     with transaction.atomic():
         for item in found:
-            _store(user, company, contact_type, provider.key, item, now)
+            _store(user, company, contact_type, answer.providers[-1].key, item, now)
         search, _ = ContactSearch.objects.update_or_create(
             owner=user,
             company=company,
             contact_type=contact_type,
-            defaults={"provider": provider.key, "domain": domain, "result_count": len(found), "searched_at": now},
+            defaults={
+                "provider": ",".join(provider.key for provider in answer.providers),
+                "domain": domain,
+                "result_count": len(found),
+                "searched_at": now,
+            },
         )
-    return search
+    return search, answer.problems
 
 
 def _store(user, company, contact_type, provider_key, item, now):
@@ -109,6 +134,8 @@ def _store(user, company, contact_type, provider_key, item, now):
 def _apply_status(contact, item):
     """Record a newer check without letting a vague answer replace a clear one."""
     contact.source_url = contact.source_url or safe_url(item.source_url, 1000)
+    if contact.bounced_at:  # A real delivery failure outweighs what a provider says.
+        return
     clear = {Status.VERIFIED, Status.INVALID}
     if item.status == Status.UNVERIFIED and contact.verification_status in clear | {Status.PUBLIC}:
         return
@@ -116,6 +143,51 @@ def _apply_status(contact, item):
         return
     contact.verification_status = item.status
     contact.status_note = item.note[:300]
+
+
+def with_last_email(contacts, job=None):
+    """Add when each contact was last emailed from this app, and the email to follow up, for `job` if given."""
+    sent = OutreachEmail.objects.filter(contact=OuterRef("pk"), status="sent", recipient_email=OuterRef("email"))
+    if job:
+        sent = sent.filter(job=job)
+    return contacts.annotate(
+        last_emailed_at=Max("outreach_emails__sent_at", filter=Q(outreach_emails__status="sent")),
+        last_email_id=Subquery(sent.order_by("-sent_at").values("pk")[:1]),
+    )
+
+
+def directory(user):
+    """Companies with saved contacts, each with its contacts and the jobs an email could be about."""
+    contacts = with_last_email(Contact.objects.filter(owner=user)).select_related("company").order_by("name", "email")
+    companies = {}
+    for contact in contacts:
+        entry = companies.setdefault(contact.company_id, {"company": contact.company, "contacts": [], "jobs": []})
+        entry["contacts"].append(contact)
+
+    application = Application.objects.filter(owner=user, job=OuterRef("pk"))
+    best = JobMatch.objects.filter(owner=user, job=OuterRef("pk"), is_recommended=True)
+    jobs = (
+        Job.objects.filter(company_id__in=companies)
+        .annotate(
+            application_status=Subquery(application.values("status")[:1]), best_score=Subquery(best.values("score")[:1])
+        )
+        .filter(Q(is_active=True) | Q(application_status__isnull=False))
+        .order_by(F("best_score").desc(nulls_last=True), "title")
+        .defer("description")
+    )
+    # Jobs the user already tracks come first.
+    for job in sorted(jobs, key=lambda job: job.application_status is None):
+        companies[job.company_id]["jobs"].append(job)
+    return sorted(companies.values(), key=lambda entry: entry["company"].name.lower())
+
+
+@transaction.atomic
+def add_to_directory(user, company_name, values):
+    """Save a contact by company name, for companies with or without collected jobs."""
+    company, _ = Company.objects.get_or_create(
+        normalized_name=normalize_company(company_name), defaults={"name": company_name}
+    )
+    return add_contact(user, company, values)
 
 
 def add_contact(user, company, values):
@@ -144,8 +216,10 @@ def verify_contact(contact):
     """Check the address again. Deletes the contact if the person has opted out of processing."""
     if not contact.email:
         raise ValidationError({"email": ["This contact has no email to check."]})
+    if contact.bounced_at:
+        raise ValidationError({"email": ["An email to this address bounced. Undo that first to check it again."]})
     try:
-        item = _provider().verify(contact.email)
+        item = _first_answer(lambda provider: provider.verify(contact.email), verifying=True).value
     except EmailOptOut as exc:
         contact.delete()
         raise ContactError(f"{exc} The contact has been deleted.") from exc
@@ -159,9 +233,23 @@ def verify_contact(contact):
     return contact
 
 
+def set_bounced(contact, bounced):
+    """Record that an email to this address came back, or undo that."""
+    if bounced:
+        if not contact.email:
+            raise ValidationError({"email": ["This contact has no email."]})
+        contact.bounced_at = timezone.now()
+        contact.verification_status, contact.status_note = Status.INVALID, "You reported that an email to this address bounced."
+    elif contact.bounced_at:
+        contact.bounced_at = None
+        contact.verification_status, contact.status_note = Status.UNVERIFIED, "You undid a bounce report."
+    contact.save()
+    return contact
+
+
 def find_email(contact):
     """Look for the email of a person the user already knows by name."""
-    provider = _provider()
+    _providers()
     if contact.email:
         raise ValidationError({"email": ["This contact already has an email."]})
     if len(contact.name.split()) < 2:
@@ -169,12 +257,14 @@ def find_email(contact):
     if not contact.company.domain:
         raise ValidationError({"domain": ["Confirm the company's website first."]})
     try:
-        item = provider.find_email(contact.name, contact.company.domain)
+        answer = _first_answer(lambda provider: _find_email(provider, contact))
     except EmailOptOut as exc:
         contact.delete()
         raise ContactError(f"{exc} The contact has been deleted.") from exc
-    if item is None or not _is_email(item.email):
-        contact.status_note = f"{provider.label} found no email for this person."
+    item = answer.value
+    if item is None:
+        names = ", ".join(provider.label for provider in answer.providers)
+        contact.status_note = f"No email found for this person by {names}."
     elif Contact.objects.filter(owner=contact.owner, company=contact.company, email=item.email).exists():
         raise ValidationError({"email": [f"{item.email} is already saved as another contact."]})
     else:
@@ -227,8 +317,53 @@ def _is_email(value):
     return len(value) <= 254
 
 
-def _provider():
-    provider = get_provider()
-    if provider is None:
+def _find_email(provider, contact):
+    item = provider.find_email(contact.name, contact.company.domain)
+    return item if item and _is_email(item.email) else None
+
+
+@dataclass
+class Answer:
+    value: object
+    # Those that answered. When something was found, the last one found it.
+    providers: list
+    problems: list[str]
+
+
+def _first_answer(ask, provider_key="", verifying=False):
+    """Ask each provider until one finds something. Raises ContactError only when none could answer.
+
+    An opt-out stops the lookup: another provider must not be used to get around it.
+    """
+    answered, problems = [], []
+    providers = _providers(provider_key)
+    if verifying:
+        providers = [provider for provider in providers if provider.can_verify]
+        if not providers:
+            raise ContactError("None of your providers can check addresses. Add a Hunter or Skrapp key to .env.")
+    for provider in providers:
+        try:
+            value = ask(provider)
+        except EmailOptOut:
+            raise
+        except ContactError as exc:
+            problems.append(str(exc))
+            continue
+        answered.append(provider)
+        if value:
+            return Answer(value, answered, problems)
+    if not answered:
+        raise ContactError(" ".join(problems))
+    return Answer(None, answered, problems)
+
+
+def _providers(key=""):
+    """The providers to ask, in order, or only the chosen one."""
+    providers = get_providers()
+    if not providers:
         raise ContactError(NOT_SET_UP)
-    return provider
+    if key:
+        providers = [provider for provider in providers if provider.key == key]
+        if not providers:
+            raise ValidationError({"provider": ["This provider is not set up."]})
+    return providers

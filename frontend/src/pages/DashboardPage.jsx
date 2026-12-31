@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 
 import EmptyState from '../components/EmptyState'
 import ErrorState from '../components/ErrorState'
+import { DEFAULT_POSTED } from '../components/JobFilters'
 import JobRow from '../components/JobRow'
 import PageHeader from '../components/PageHeader'
 import Skeleton from '../components/Skeleton'
@@ -43,7 +44,7 @@ export default function DashboardPage() {
                   {loading ? <Skeleton className="h-8 w-12" /> : data[key].toLocaleString()}
                 </dd>
                 {key === 'relevant_jobs' && data && (
-                  <dd className="text-xs text-neutral-600">Match of {data.relevant_threshold}% or more</dd>
+                  <dd className="text-xs text-neutral-600">{data.relevant_threshold}% match or more, last 30 days</dd>
                 )}
               </div>
             ))}
@@ -69,7 +70,7 @@ const TOP_COUNT = 8
 
 /** The best matches the user has not acted on yet. */
 function TopMatches({ threshold, onStatusChange }) {
-  const load = useCallback((signal) => getJobs({ sort: 'match', min_score: threshold, status: 'none' }, signal), [threshold])
+  const load = useCallback((signal) => getJobs({ sort: 'match', min_score: threshold, status: 'none', posted_within: DEFAULT_POSTED }, signal), [threshold])
   const { data, error, loading, retry } = useApi(load)
 
   return (
@@ -84,7 +85,7 @@ function TopMatches({ threshold, onStatusChange }) {
       {error && <ErrorState error={error} onRetry={retry} />}
       {data?.count === 0 && (
         <EmptyState title="No strong matches to review" action={<Link to="/resumes" className="btn">Check my resumes</Link>}>
-          Jobs scoring {threshold}% or more appear here until you save them. Scores need at least one reviewed resume.
+          Jobs from the last 30 days scoring {threshold}% or more appear here until you save them. Scores need at least one reviewed resume.
         </EmptyState>
       )}
       {data?.count > 0 && (

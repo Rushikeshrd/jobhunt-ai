@@ -3,7 +3,9 @@ import { useState } from 'react'
 
 import { collectJobSource } from '../services/api'
 
-/** Collect every active source in turn, showing progress. */
+const AT_ONCE = 4
+
+/** Collect every active source, a few at a time, showing progress. */
 export default function CollectJobs({ sources, onDone }) {
   const [progress, setProgress] = useState(null)
   const [report, setReport] = useState(null)
@@ -12,8 +14,12 @@ export default function CollectJobs({ sources, onDone }) {
   const collect = async () => {
     setReport(null)
     const totals = { created: 0, skipped: 0, problems: [] }
-    for (const [index, source] of active.entries()) {
-      setProgress(`${index + 1} of ${active.length}: ${source.name}`)
+    const waiting = [...active]
+    let finished = 0
+    const showProgress = () => setProgress(`${finished} of ${active.length} sources done`)
+    const work = async () => {
+      const source = waiting.shift()
+      if (!source) return
       try {
         const result = await collectJobSource(source.id)
         totals.created += result.last_result.created ?? 0
@@ -22,7 +28,12 @@ export default function CollectJobs({ sources, onDone }) {
         if (error.status === 409) totals.skipped += 1
         else totals.problems.push(`${source.name}: ${error.message}`)
       }
+      finished += 1
+      showProgress()
+      await work()
     }
+    showProgress()
+    await Promise.all(Array.from({ length: AT_ONCE }, work))
     setProgress(null)
     setReport(totals)
     onDone()

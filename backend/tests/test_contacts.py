@@ -15,7 +15,7 @@ from integrations.contact_discovery.hunter import HunterProvider
 
 from .factories import make_job
 
-GET = "integrations.contact_discovery.hunter.requests.get"
+GET = "integrations.contact_discovery.base.requests.request"
 TODAY = date.today().isoformat()
 PAGE = [{"uri": "https://example.com/team", "still_on_page": True}]
 
@@ -122,7 +122,11 @@ class CleaningTests(SimpleTestCase):
         self.assertEqual(safe_url("https://example.com/a", 500), "https://example.com/a")
 
 
-@override_settings(LOCAL_SINGLE_USER_MODE=True, CONTACT_PROVIDERS={"hunter": {"api_key": "secret-key"}})
+@override_settings(
+    LOCAL_SINGLE_USER_MODE=True,
+    CONTACT_PROVIDERS={"hunter": {"api_key": "secret-key"}},
+    CONTACT_PROVIDER_ORDER=["hunter"],
+)
 class ContactApiTests(APITestCase):
     def setUp(self):
         self.user = get_local_user()
@@ -168,7 +172,7 @@ class ContactApiTests(APITestCase):
         self.assertEqual(by_type("hr"), ["rec", "hr"])
         self.assertEqual(by_type("employee"), ["dev", "cto", "guess"])
         dev, guess = (next(c for c in contacts if c["email"].startswith(name)) for name in ("dev", "guess"))
-        self.assertEqual((dev["profile_url"], dev["can_email"], guess["can_email"]), ("", True, False))
+        self.assertEqual((dev["profile_url"], dev["can_email"], guess["can_email"]), ("", True, True))
 
         self.search("employee", found(person("dev@example.com", status="unknown", provenance="inferred")))
         self.assertEqual(Contact.objects.get(email="dev@example.com").verification_status, "verified")
@@ -205,7 +209,7 @@ class ContactApiTests(APITestCase):
                  "verification": {"date": TODAY, "status": "accept_all"}}  # fmt: skip
         with patch(GET, return_value=reply(guess)):
             result = self.post(f"{url}find-email/").json()
-        self.assertEqual((result["email"], result["can_email"]), ("asha@example.com", False))
+        self.assertEqual((result["email"], result["can_email"], result["cannot_confirm"]), ("asha@example.com", True, True))
 
         def verify(status):
             data = {"email": "asha@example.com", "status": status, "verification": {"date": TODAY, "status": status}}
@@ -224,12 +228,12 @@ class ContactApiTests(APITestCase):
         data = {"email": "jobs@example.com", "status": "accept_all", "verification": {"date": TODAY}}
         with patch(GET, return_value=reply(data)):
             result = self.post(f"/api/contacts/{contact['id']}/verify/").json()
-        self.assertEqual(result["verification_status"], "public")
+        self.assertEqual((result["verification_status"], result["cannot_confirm"]), ("public", False))
 
     def test_without_a_key(self):
         self.confirm_domain()
         with override_settings(CONTACT_PROVIDERS={"hunter": {"api_key": ""}}), patch(GET) as get:
-            self.assertIsNone(self.client.get(self.url).json()["provider"])
+            self.assertEqual(self.client.get(self.url).json()["providers"], [])
             response = self.post(f"{self.url}search/", contact_type="hr")
         self.assertIn("HUNTER_API_KEY", response.json()["error"]["message"])
         get.assert_not_called()

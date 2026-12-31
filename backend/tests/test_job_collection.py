@@ -8,11 +8,14 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
+from apps.applications.models import Application
 from apps.jobs.models import Job, JobSource
-from apps.jobs.normalize import contains_term, find_experience, normalize_company, normalize_url
+from apps.jobs.normalize import contains_term, find_experience, normalize_company, normalize_url, site_url
+from apps.jobs.serializers import CONFIG_SERIALIZERS
 from apps.jobs.services import CollectedTooRecently, collect_source
+from apps.profiles.services import get_local_user
 from integrations.job_sources import COLLECTORS
-from integrations.job_sources.base import JobPosting, SourceError, get_json, html_to_text
+from integrations.job_sources.base import JobPosting, NotFound, SourceError, get_json, html_to_text
 
 
 class NormalizeTests(SimpleTestCase):
@@ -24,6 +27,19 @@ class NormalizeTests(SimpleTestCase):
         for bad in ("javascript:alert(1)", "/jobs/1", ""):
             with self.assertRaises(ValueError):
                 normalize_url(bad)
+
+    def test_site_url(self):
+        linkedin = "https://www.linkedin.com/jobs/view/4123"
+        naukri = "https://www.naukri.com/job-listings-python-developer-acme-pune-3-to-5-years-0101"
+        cases = {
+            "https://www.linkedin.com/jobs/search/?currentJobId=4123&keywords=python": linkedin,
+            "https://in.linkedin.com/jobs/view/python-developer-at-acme-4123?trk=x": linkedin,
+            "https://www.linkedin.com/jobs/view/4123/": linkedin,
+            f"{naukri}?src=jobsearch&sid=17": naukri,
+            "https://notlinkedin.com/jobs/view/4123?a=1": "https://notlinkedin.com/jobs/view/4123?a=1",
+        }
+        for url, expected in cases.items():
+            self.assertEqual(site_url(url), expected)
 
     def test_company(self):
         self.assertEqual(normalize_company("Acme Systems Pvt. Ltd."), normalize_company("ACME Systems"))
@@ -60,6 +76,8 @@ class NormalizeTests(SimpleTestCase):
 
 
 BOARD = {"company": "Acme", "board": "acme"}
+WORKDAY = {"company": "Acme", "board": "acme.wd5/Jobs"}
+ORACLE = {"company": "Acme", "board": "acme.fa.us2/CX_1"}
 
 
 class CollectorTests(SimpleTestCase):
@@ -120,8 +138,161 @@ class CollectorTests(SimpleTestCase):
         self.assertEqual((jobs[0].location, jobs[0].salary_period), ("Remote, India", "year"))
         self.assertIsNotNone(jobs[0].expires_at)
 
+    def test_ashby(self):
+        salary = {"compensationType": "Salary", "interval": "1 YEAR", "currencyCode": "INR", "minValue": 1, "maxValue": 2}
+        india = {"postalAddress": {"addressCountry": "India"}}
+        item = {
+            "id": "a",
+            "title": "Engineer",
+            "jobUrl": "https://ashby.example/a",
+            "location": "Bangalore HQ",
+            "address": india,
+            "secondaryLocations": [{"location": "India", "address": india}],
+            "workplaceType": "OnSite",
+            "publishedAt": "2026-12-01T10:00:00.000+00:00",
+            "descriptionHtml": "<ul><li>Python</li></ul>",
+            "compensation": {"compensationTiers": [{}], "summaryComponents": [{"compensationType": "Bonus"}, salary]},
+        }
+        tiers = item | {"id": "b", "compensation": {"compensationTiers": [{}, {}], "summaryComponents": [salary]}}
+        hidden = item | {"id": "c", "isListed": False}
+        _, (job, tiered) = self.fetch("ashby", BOARD, {"jobs": [item, tiers, hidden]})
+        self.assertEqual((job.location, job.work_mode), ("Bangalore HQ, India; India", "onsite"))
+        self.assertEqual((job.salary_min, job.salary_max, job.salary_period), (1, 2, "year"))
+        self.assertIsNone(tiered.salary_min)
+        self.assertIn("• Python", job.description)
+
+    def test_smartrecruiters(self):
+        def item(number):
+            place = {"fullLocation": "Pune, , India", "hybrid": True}
+            return {"id": str(number), "name": "Engineer", "location": place, "releasedDate": "2026-12-23T09:02:34.025Z"}
+
+        pages = [{"totalFound": 101, "content": [item(n) for n in range(100)]}, {"totalFound": 101, "content": [item(100)]}]
+        collector = COLLECTORS["smartrecruiters"](BOARD | {"country": "IN"})
+        detail = {"jobAd": {"sections": {"jobDescription": {"title": "Role", "text": "<p>Build</p>"}}}}
+        with patch("integrations.job_sources.smartrecruiters.get_json", side_effect=[*pages, detail, NotFound("gone")]) as get:
+            jobs = list(collector.fetch())
+            self.assertTrue(collector.complete(jobs[0]))
+            self.assertFalse(collector.complete(jobs[1]))
+        self.assertEqual(len(jobs), 101)
+        self.assertEqual(get.call_args_list[1].kwargs["params"], {"limit": 100, "offset": 100, "country": "in"})
+        self.assertEqual((jobs[0].location, jobs[0].work_mode, jobs[0].description), ("Pune, India", "hybrid", "Role\nBuild"))
+
+    def test_smartrecruiters_unknown_company_and_too_many_jobs(self):
+        collector = COLLECTORS["smartrecruiters"](BOARD)
+        with patch("integrations.job_sources.smartrecruiters.get_json", return_value={"totalFound": 0, "content": []}):
+            self.assertEqual(list(collector.fetch()), [])  # Fine for a company that is not hiring now.
+            with self.assertRaisesMessage(SourceError, "Check the name"):
+                collector.check()
+        with patch("integrations.job_sources.smartrecruiters.get_json", return_value={"totalFound": 5000, "content": []}):
+            with self.assertRaisesMessage(SourceError, "country code"):
+                list(collector.fetch())
+
+    def test_workday(self):
+        india = {"descriptor": "India", "id": "in", "count": 21}
+        facets = [
+            {"facetParameter": "country", "values": [india, {"descriptor": "Indiana", "id": "us", "count": 9}]},
+            {"facetParameter": "group", "values": [{"facetParameter": "locations", "values": [{"descriptor": "Pune", "id": "p", "count": 90}]}]},
+        ]
+
+        def item(number, places):
+            return {"title": "Engineer", "externalPath": f"/job/Pune/Engineer_R-{number}", "locationsText": places}
+
+        pages = [
+            {"total": 500, "facets": facets, "jobPostings": []},
+            {"total": 21, "jobPostings": [item(1, "2 Locations"), {}]},
+            {"total": 0, "jobPostings": [item(2, "Pune")]},
+        ]
+        info = {"jobDescription": "<p>Build</p>", "location": "Pune", "additionalLocations": ["Chennai"], "remoteType": "On Site",
+                "country": {"descriptor": "India"}, "startDate": "2026-12-30"}  # fmt: skip
+        collector = COLLECTORS["workday"](WORKDAY | {"locations": ["India", "Pune"]})
+        with patch("integrations.job_sources.workday.get_json", side_effect=[*pages, {"jobPostingInfo": info}, NotFound("gone")]) as get:
+            jobs = list(collector.fetch())
+            self.assertTrue(collector.complete(jobs[0]))
+            self.assertFalse(collector.complete(jobs[1]))
+        bodies = [call.kwargs["body"] for call in get.call_args_list[:3]]
+        self.assertEqual([(b["appliedFacets"], b["offset"]) for b in bodies], [({}, 0), ({"country": ["in"]}, 0), ({"country": ["in"]}, 20)])
+        self.assertEqual(get.call_args_list[3].args[0], "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/Jobs/job/Pune/Engineer_R-1")
+        self.assertEqual((jobs[0].external_id, jobs[0].url), ("R-1", "https://acme.wd5.myworkdayjobs.com/Jobs/job/Pune/Engineer_R-1"))
+        self.assertEqual((jobs[0].location, jobs[0].work_mode, jobs[0].description), ("Pune; Chennai, India", "onsite", "Build"))
+        self.assertEqual(jobs[0].posted_at.day, 30)
+
+    def test_workday_reads_a_sample_of_a_huge_board(self):
+        collector = COLLECTORS["workday"](WORKDAY)
+        with patch("integrations.job_sources.workday.get_json", return_value={"total": 2000, "jobPostings": []}) as get:
+            list(collector.fetch())
+        self.assertEqual((get.call_count, collector.is_partial), (10, True))
+
+    def test_oracle(self):
+        item = {"Id": "7", "Title": "Engineer", "PostedDate": "2026-12-30", "PrimaryLocation": "Pune, India",
+                "WorkplaceTypeCode": "ORA_HYBRID", "secondaryLocations": [{"Name": "Chennai, India"}]}  # fmt: skip
+        listing = {"items": [{"TotalJobsCount": 1, "requisitionList": [item]}]}
+        detail = {"items": [{"ExternalDescriptionStr": "<p>Build</p>", "ExternalQualificationsStr": "<p>Python</p>"}]}
+        collector = COLLECTORS["oracle"](ORACLE | {"country": "IN"})
+        with patch("integrations.job_sources.oracle.get_json", side_effect=[listing, detail, {"items": []}]) as get:
+            [job] = collector.fetch()
+            self.assertTrue(collector.complete(job))
+            self.assertFalse(collector.complete(posting(8)))
+        self.assertIn("siteNumber=CX_1,limit=200,offset=0,sortBy=POSTING_DATES_DESC,location=India", get.call_args_list[0].args[0])
+        self.assertEqual(job.url, "https://acme.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/7")
+        self.assertEqual((job.location, job.work_mode), ("Pune, India; Chennai, India", "hybrid"))
+        self.assertEqual(job.description, "Build\n\nQualifications\nPython")
+
+    def test_eightfold(self):
+        def page(*ids):
+            item = {"name": "Engineer", "locations": ["India, Pune"], "postedTs": 1798699379, "workLocationOption": "onsite"}
+            return {"data": {"count": 11, "positions": [item | {"id": number} for number in ids]}}
+
+        collector = COLLECTORS["eightfold"](BOARD | {"country": "IN"})
+        replies = [page(*range(10)), page(10), {"data": {"jobDescription": "<b>Build</b>"}}, NotFound("gone")]
+        patches = patch("integrations.job_sources.eightfold.get_json", side_effect=replies), patch("time.sleep")
+        with patches[0] as get, patches[1], patch("integrations.job_sources.eightfold.MAX_JOBS", 11):
+            jobs = list(collector.fetch())
+            self.assertTrue(collector.complete(jobs[0]))
+            self.assertFalse(collector.complete(jobs[1]))
+            collector.details_left = 0
+            self.assertTrue(collector.complete(jobs[2]))
+        self.assertEqual((get.call_count, jobs[2].description), (4, ""))  # Left for the next collection.
+        params = get.call_args_list[1].kwargs["params"]
+        self.assertEqual((params["domain"], params["location"], params["start"]), ("acme.com", "India", 10))
+        self.assertEqual((len(jobs), jobs[0].url), (11, "https://acme.eightfold.ai/careers/job/0"))
+        self.assertEqual((jobs[0].work_mode, jobs[0].description, jobs[0].posted_at.year), ("onsite", "Build", 2026))
+
+    def test_rippling(self):
+        item = {"uuid": "a", "name": "Engineer", "url": "https://ats.rippling.com/acme/jobs/a", "workLocation": {"label": "Bangalore, India"}}
+        detail = {"description": {"company": "<p>Acme</p>", "role": "<p>Build</p>"}, "workLocations": ["Bangalore, India", "Remote (India)"],
+                  "createdOn": "2026-12-23T09:12:46.120000-08:00"}  # fmt: skip
+        collector = COLLECTORS["rippling"](BOARD)
+        with patch("integrations.job_sources.rippling.get_json", side_effect=[[item], detail]):
+            [job] = collector.fetch()
+            self.assertTrue(collector.complete(job))
+        self.assertEqual((job.location, job.work_mode), ("Bangalore, India; Remote (India)", "remote"))
+        self.assertEqual((job.description, job.posted_at.day), ("Build\n\nAcme", 23))
+
+    def test_amazon(self):
+        item = {"id_icims": "9", "title": "SDE", "job_path": "/en/jobs/9/sde", "normalized_location": "Bengaluru, Karnataka, IND",
+                "posted_date": "December  3, 2026", "description": "Build", "basic_qualifications": "- 3+ years<br/>- Java"}  # fmt: skip
+        collector = COLLECTORS["amazon"]({"queries": ["software"], "country": "IN"})
+        with patch("integrations.job_sources.amazon.get_json", return_value={"hits": 1, "jobs": [item]}) as get:
+            [job] = collector.fetch()
+        self.assertEqual(get.call_args.kwargs["params"]["normalized_country_code[]"], "IND")
+        self.assertEqual((job.company, job.url), ("Amazon", "https://www.amazon.jobs/en/jobs/9/sde"))
+        self.assertEqual((job.location, job.posted_at.day), ("Bengaluru, Karnataka, India", 3))
+        self.assertEqual(job.description, "Build\n\nBasic qualifications\n- 3+ years\n- Java")
+        with self.assertRaisesMessage(SourceError, "cannot search in FR"):
+            list(COLLECTORS["amazon"]({"queries": ["software"], "country": "FR"}).fetch())
+
+    def test_career_site_addresses(self):
+        good = {"workday": ["acme.wd5/Jobs"], "oracle": ["jpmc.fa/CX_1001", "a.fa.us2/CX"], "eightfold": ["acme"]}
+        bad = {"workday": ["acme", "x.example/a", "acme.wd5/a/b"], "oracle": ["acme", "a.fa/b?c", "a.fa@evil/b"], "eightfold": ["a.b", "a/b"]}
+        for boards, expected in ((good, True), (bad, False)):
+            for key, names in boards.items():
+                for name in names:
+                    serializer = CONFIG_SERIALIZERS[key](data={"company": "Acme", "board": name})
+                    self.assertEqual(serializer.is_valid(), expected, name)
+        self.assertFalse(CONFIG_SERIALIZERS["oracle"](data=ORACLE | {"country": "FR"}).is_valid())
+
     def test_unexpected_format(self):
-        for key, config in (("greenhouse", BOARD), ("lever", BOARD), ("himalayas", {"queries": ["a"]})):
+        for key, config in (("greenhouse", BOARD), ("lever", BOARD), ("ashby", BOARD), ("smartrecruiters", BOARD), ("workday", WORKDAY), ("oracle", ORACLE), ("eightfold", BOARD), ("rippling", BOARD), ("amazon", {"queries": ["a"]}), ("himalayas", {"queries": ["a"]})):
             with self.assertRaises(SourceError):
                 self.fetch(key, config, {"error": "x"})
 
@@ -191,6 +362,36 @@ class CollectSourceTests(TestCase):
         collect(source, posting(1), posting(2, title="Accountant"), posting(3, location="Texas"))
         self.assertEqual((source.last_result["created"], source.last_result["filtered"]), (1, 2))
 
+    def test_details_are_read_only_for_wanted_jobs(self):
+        source = make_source("smartrecruiters", config=BOARD | {"title_keywords": ["engineer"]})
+        with patch.object(COLLECTORS["smartrecruiters"], "complete", side_effect=lambda job: job.external_id == "1") as complete:
+            collect(source, posting(1), posting(2, title="Accountant"), posting(3))
+        self.assertEqual(complete.call_count, 2)
+        self.assertEqual(Job.objects.get().external_id, "1")
+
+    def test_known_details_are_not_read_again(self):
+        source = make_source("workday", config=WORKDAY)
+        listed = {"description": "", "location": "India (2 Locations)"}
+
+        def complete(self, job):
+            job.description, job.location = f"About {job.title}", "Pune; Chennai, India"
+            return True
+
+        with patch.object(COLLECTORS["workday"], "complete", autospec=True, side_effect=complete) as read:
+            collect(source, posting(1, **listed), posting(2, **listed))
+            collect(source, posting(1, **listed), posting(2, **listed, title="Data Engineer"))
+        self.assertEqual(read.call_count, 3)
+        jobs = Job.objects.order_by("external_id").values_list("description", "location")
+        self.assertEqual(list(jobs), [("About Backend Engineer", "Pune; Chennai, India"), ("About Data Engineer", "Pune; Chennai, India")])
+
+    def test_partly_read_board_closes_nothing(self):
+        source = make_source()
+        collect(source, posting(1), posting(2))
+        with patch.object(COLLECTORS["lever"], "__init__", lambda self, config: self.__dict__.update(config=config, skipped=0, is_partial=True)):
+            collect(source, posting(1))
+        self.assertTrue(Job.objects.get(external_id="2").is_active)
+        self.assertIsNotNone(Job.objects.get(external_id="1").expires_at)
+
     def test_missing_job_is_closed_and_can_reopen(self):
         source = make_source()
         collect(source, posting(1), posting(2))
@@ -252,13 +453,14 @@ class CollectSourceTests(TestCase):
         self.assertEqual(Job.objects.count(), 1)
 
     def test_starter_sources_have_valid_settings_and_run_twice(self):
+        from apps.jobs.management.commands.add_starter_sources import BOARDS
         from apps.jobs.serializers import CONFIG_SERIALIZERS
 
         call_command("add_starter_sources", stdout=StringIO())
         call_command("add_starter_sources", stdout=StringIO())
         for source in JobSource.objects.all():
             CONFIG_SERIALIZERS[source.collector](data=source.config).is_valid(raise_exception=True)
-        self.assertEqual(JobSource.objects.count(), 10)
+        self.assertEqual(JobSource.objects.count(), len(BOARDS) + 2)  # Himalayas and Amazon.
 
 
 @override_settings(LOCAL_SINGLE_USER_MODE=True)
@@ -301,6 +503,19 @@ class JobApiTests(APITestCase):
         moved = self.client.patch(url, {"config": BOARD | {"board": "other"}}, format="json")
         self.assertEqual(moved.status_code, 400)
 
+    def test_delete_keeps_jobs_in_use(self):
+        source = make_source()
+        collect(source, posting(1), posting(2))
+        used = Job.objects.get(external_id="1")
+        Application.objects.create(owner=get_local_user(), job=used)
+        url = f"/api/job-sources/{source.pk}/"
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+        job = Job.objects.get()
+        self.assertEqual((job.pk, job.source.collector), (used.pk, "manual"))
+        self.assertIsNotNone(job.expires_at)
+        self.assertEqual(self.client.delete(f"/api/job-sources/{job.source_id}/").status_code, 404)
+
     def test_collect_and_cooldown(self):
         source = make_source()
         url = f"/api/job-sources/{source.pk}/collect/"
@@ -308,3 +523,54 @@ class JobApiTests(APITestCase):
             response = self.client.post(url)
         self.assertEqual((response.status_code, response.json()["active_jobs"]), (200, 1))
         self.assertEqual(self.client.post(url).status_code, 409)
+
+
+@override_settings(LOCAL_SINGLE_USER_MODE=True)
+class SaveJobTests(APITestCase):
+    body = {
+        "url": "https://www.linkedin.com/jobs/search/?currentJobId=4123",
+        "title": "Python Developer",
+        "company": "Acme Pvt Ltd",
+        "location": "Pune",
+        "description": "3+ years of experience",
+    }
+
+    def save(self, **values):
+        return self.client.post("/api/jobs/", self.body | values, format="json")
+
+    def test_saved_job_is_listed_tracked_and_has_no_source_to_collect(self):
+        response = self.save()
+        self.assertEqual((response.status_code, response.json()["created"]), (201, True))
+        job = self.client.get(f"/api/jobs/{response.json()['id']}/").json()
+        self.assertEqual((job["source"], job["application_status"], job["is_active"]), ("LinkedIn", "saved", True))
+        self.assertEqual(job["application_url"], "https://www.linkedin.com/jobs/view/4123")
+        self.assertEqual(self.client.get("/api/jobs/").json()["count"], 1)
+        self.assertFalse(self.client.get("/api/job-sources/").json()[0]["is_active"])
+        source = JobSource.objects.get()
+        self.assertEqual(self.client.patch(f"/api/job-sources/{source.pk}/", {"is_active": True}).status_code, 404)
+
+    def test_saving_again_corrects_it_and_keeps_the_status(self):
+        first = self.save().json()
+        self.client.put(f"/api/jobs/{first['id']}/application/", {"status": "applied"}, format="json")
+        again = self.save(url="https://in.linkedin.com/jobs/view/python-developer-4123?trk=x", title="Senior Developer")
+        self.assertEqual((again.status_code, again.json()), (200, {"id": first["id"], "created": False}))
+        job = self.client.get(f"/api/jobs/{first['id']}/").json()
+        self.assertEqual((job["title"], job["application_status"]), ("Senior Developer", "applied"))
+
+    def test_two_saved_jobs_stay_separate(self):
+        self.save()
+        self.save(url="https://www.linkedin.com/jobs/view/5")
+        self.save(url="https://acme.example/careers/5")
+        self.assertEqual(Job.objects.count(), 3)
+        self.assertEqual(set(JobSource.objects.values_list("name", flat=True)), {"LinkedIn", "Added by you"})
+
+    def test_job_from_a_company_board_is_only_tracked(self):
+        collect(make_source(), posting(1))
+        response = self.save(url="https://x.example/1", title="Changed")
+        job = self.client.get(f"/api/jobs/{response.json()['id']}/").json()
+        self.assertEqual((job["title"], job["application_status"], job["source"]), ("Backend Engineer", "saved", "Lever"))
+
+    def test_rejects_bad_input(self):
+        for values in ({"url": "javascript:alert(1)"}, {"url": "ftp://x.example/1"}, {"title": ""}, {"company": " "}):
+            self.assertEqual(self.save(**values).status_code, 400, values)
+        self.assertFalse(Job.objects.exists())

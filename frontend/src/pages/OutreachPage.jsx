@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom'
 
 import EmptyState from '../components/EmptyState'
 import ErrorState from '../components/ErrorState'
+import FollowUpButton from '../components/FollowUpButton'
 import PageHeader from '../components/PageHeader'
 import Skeleton from '../components/Skeleton'
 import StatusBadge from '../components/StatusBadge'
@@ -42,14 +43,21 @@ export default function OutreachPage() {
                   {email.recipient_email}
                 </p>
                 <p className="mt-0.5 text-sm text-neutral-600">
-                  {kindLabel(email.kind)} ·{' '}
+                  {kindLabel(email.kind)}
+                  {email.is_follow_up && ' follow-up'} ·{' '}
                   <Link to={`/jobs/${email.job.id}`} className="underline">
                     {email.job.title}, {email.job.company}
                   </Link>{' '}
                   · {email.sent_at ? `Sent ${formatDateTime(email.sent_at)}` : `Updated ${formatDateTime(email.updated_at)}`}
+                  {email.followed_up_at && ` · Followed up ${formatDateTime(email.followed_up_at)}`}
                 </p>
               </div>
-              <StatusBadge {...emailStatus(email)} />
+              <div className="flex flex-wrap items-center gap-3">
+                <StatusBadge {...emailStatus(email)} />
+                {email.can_follow_up && !email.is_follow_up && (
+                  <FollowUpButton emailId={email.id} recipient={email.recipient_name || email.recipient_email} />
+                )}
+              </div>
             </li>
           ))}
         </ul>

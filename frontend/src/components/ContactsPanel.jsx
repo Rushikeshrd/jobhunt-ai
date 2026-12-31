@@ -8,6 +8,7 @@ import { CONTACT_TYPES, linkedinSearchUrl } from '../utils/contacts'
 import { firstMessage } from '../utils/errors'
 import { formatDate } from '../utils/format'
 import CompanyWebsite from './CompanyWebsite'
+import ConfirmDialog from './ConfirmDialog'
 import ContactForm from './ContactForm'
 import ContactItem from './ContactItem'
 import ErrorState from './ErrorState'
@@ -54,7 +55,10 @@ function ContactGroup({ type, job, data, onChange, onNeedWebsite }) {
   const [busy, setBusy] = useState(false)
   const [adding, setAdding] = useState(false)
   const [error, setError] = useState(null)
+  const [provider, setProvider] = useState('')
+  const [outcome, setOutcome] = useState(null)
   const [asked, setAsked] = useState(false)
+  const [confirming, setConfirming] = useState(false)
   const contacts = data.contacts.filter((contact) => contact.contact_type === type.value)
   const search = data.searches.find((item) => item.contact_type === type.value)
 
@@ -66,8 +70,9 @@ function ContactGroup({ type, job, data, onChange, onNeedWebsite }) {
     }
     setBusy(true)
     setError(null)
+    setOutcome(null)
     try {
-      await findContacts(job.id, type.value)
+      setOutcome(await findContacts(job.id, type.value, provider))
       onChange()
     } catch (cause) {
       setError(firstMessage(cause.details) ?? cause.message)
@@ -81,15 +86,31 @@ function ContactGroup({ type, job, data, onChange, onNeedWebsite }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="text-sm font-medium">{type.title}</h3>
         <div className="flex flex-wrap gap-2">
-          {data.provider && (
+          {data.providers.length > 1 && (
+            <select
+              className="input w-auto"
+              aria-label={`Provider for ${type.title}`}
+              disabled={busy}
+              value={provider}
+              onChange={(event) => setProvider(event.target.value)}
+            >
+              <option value="">Automatic</option>
+              {data.providers.map((item) => (
+                <option key={item.key} value={item.key}>
+                  {item.label} only
+                </option>
+              ))}
+            </select>
+          )}
+          {data.providers.length > 0 && (
             <button
               type="button"
               className={search ? 'btn' : 'btn btn-primary'}
               disabled={busy}
-              onClick={find}
+              onClick={() => (contacts.length > 0 && data.domain ? setConfirming(true) : find())}
             >
               <Search size={15} aria-hidden="true" />
-              {busy ? 'Searching…' : search ? `Search ${data.provider} again` : `${type.find} with ${data.provider}`}
+              {busy ? 'Searching…' : search ? 'Search again' : type.find}
             </button>
           )}
           <button type="button" className="btn" aria-expanded={adding} onClick={() => setAdding(!adding)}>
@@ -97,6 +118,20 @@ function ContactGroup({ type, job, data, onChange, onNeedWebsite }) {
           </button>
         </div>
       </div>
+      {confirming && (
+        <ConfirmDialog
+          title="Search for more people?"
+          confirmLabel="Search anyway"
+          onConfirm={() => {
+            setConfirming(false)
+            find()
+          }}
+          onCancel={() => setConfirming(false)}
+        >
+          You already have {contacts.length} {contacts.length === 1 ? 'contact' : 'contacts'} of this type at {job.company}. A new
+          search may use credits.
+        </ConfirmDialog>
+      )}
       {asked && !data.domain && (
         <p role="status" className="mt-3 text-sm text-amber-900">
           Confirm the company website above, then search.
@@ -105,6 +140,12 @@ function ContactGroup({ type, job, data, onChange, onNeedWebsite }) {
       {error && (
         <p role="alert" className="mt-3 text-sm text-red-700">
           {error}
+        </p>
+      )}
+      {outcome && (
+        <p role="status" className="mt-3 text-sm text-neutral-700">
+          {outcome.result_count > 0 && `${outcome.providers.at(-1)} returned ${outcome.result_count}. `}
+          {outcome.problems.join(' ')}
         </p>
       )}
       {adding && (
@@ -121,13 +162,13 @@ function ContactGroup({ type, job, data, onChange, onNeedWebsite }) {
       {contacts.length > 0 ? (
         <ul className="mt-2 divide-y divide-neutral-200">
           {contacts.map((contact) => (
-            <ContactItem key={contact.id} job={job} contact={contact} data={data} onChange={onChange} />
+            <ContactItem key={contact.id} jobs={[job]} contact={contact} data={data} onChange={onChange} />
           ))}
         </ul>
       ) : (
         !adding && (
           <p className="mt-2 text-sm text-neutral-600">
-            {search ? `${data.provider ?? 'The search'} found nobody at ${search.domain} on ${formatDate(search.searched_at)}.` : type.empty}{' '}
+            {search ? `${search.providers.join(', ')} found nobody at ${search.domain} on ${formatDate(search.searched_at)}.` : type.empty}{' '}
             <a
               className="text-blue-800 underline"
               href={linkedinSearchUrl(job.company, type.linkedin)}

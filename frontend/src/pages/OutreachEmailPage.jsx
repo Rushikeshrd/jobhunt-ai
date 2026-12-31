@@ -5,6 +5,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import ConfirmDialog from '../components/ConfirmDialog'
 import ErrorState from '../components/ErrorState'
 import Field from '../components/Field'
+import FollowUpButton from '../components/FollowUpButton'
 import Skeleton from '../components/Skeleton'
 import StatusBadge from '../components/StatusBadge'
 import useApi from '../hooks/useApi'
@@ -134,7 +135,7 @@ function EmailEditor({ initial }) {
       <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 flex-1 basis-72">
           <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-xl font-semibold">{email.kind === 'hr' ? 'Email to HR' : 'Referral request'}</h1>
+            <h1 className="text-xl font-semibold">{email.is_follow_up ? 'Follow-up' : email.kind === 'hr' ? 'Email to HR' : 'Referral request'}</h1>
             <StatusBadge {...emailStatus(email)} />
           </div>
           <p className="mt-1 text-sm text-neutral-600">
@@ -164,9 +165,17 @@ function EmailEditor({ initial }) {
           .
         </p>
       )}
+      {editable && email.is_follow_up && email.warnings.length > 0 && (
+        <ul className="mb-4 list-disc space-y-1 rounded-lg border border-amber-200 bg-amber-50 py-3 pr-4 pl-8 text-sm text-amber-900">
+          {email.warnings.map((warning) => (
+            <li key={warning}>{warning}</li>
+          ))}
+        </ul>
+      )}
       {editable && email.previous_emails.length > 0 && (
         <p className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           You already emailed this person on {formatDate(email.previous_emails[0].sent_at)}: “{email.previous_emails[0].subject}”.
+          {email.is_follow_up && ' Check Gmail first: the app cannot see whether they replied.'}
         </p>
       )}
 
@@ -184,7 +193,7 @@ function EmailEditor({ initial }) {
         <Field label="Message">
           {(control) => <textarea {...control} className="input" rows={16} maxLength={10000} value={form.body} onChange={edit('body')} />}
         </Field>
-        {editable && ai.data?.available && (
+        {editable && !email.is_follow_up && ai.data?.available && (
           <div className="flex flex-wrap items-center gap-3 text-sm">
             <button type="button" className="btn" onClick={suggest}>
               {busy === 'ai' ? 'Writing…' : 'Write with AI'}
@@ -228,6 +237,9 @@ function EmailEditor({ initial }) {
               Save draft
             </button>
           </>
+        )}
+        {email.can_follow_up && (
+          <FollowUpButton emailId={email.id} recipient={email.recipient_name || email.recipient_email} primary />
         )}
         <p role="status" className={`text-sm ${error ? 'text-red-700' : message ? 'text-green-800' : 'text-neutral-600'}`}>
           {error ?? message ?? (dirty ? 'You have unsaved changes.' : editable ? '' : 'Sent emails cannot be changed.')}

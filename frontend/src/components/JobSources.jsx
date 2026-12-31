@@ -1,10 +1,11 @@
-import { Pencil, Plus } from 'lucide-react'
+import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 
 import useApi from '../hooks/useApi'
-import { addJobSource, getJobSources, updateJobSource } from '../services/api'
+import { addJobSource, deleteJobSource, getJobSources, updateJobSource } from '../services/api'
 import { firstMessage } from '../utils/errors'
 import { formatDateTime } from '../utils/format'
+import ConfirmDialog from './ConfirmDialog'
 import ErrorState from './ErrorState'
 import Field from './Field'
 import Skeleton from './Skeleton'
@@ -13,13 +14,24 @@ import TagInput from './TagInput'
 const TYPES = [
   { value: 'greenhouse', label: 'Greenhouse company board', address: 'job-boards.greenhouse.io/' },
   { value: 'lever', label: 'Lever company board', address: 'jobs.lever.co/' },
+  { value: 'ashby', label: 'Ashby company board', address: 'jobs.ashbyhq.com/' },
+  { value: 'smartrecruiters', label: 'SmartRecruiters company board', address: 'jobs.smartrecruiters.com/' },
+  { value: 'workday', label: 'Workday career site', boardHint: 'From https://company.wd5.myworkdayjobs.com/SiteName, enter company.wd5/SiteName.' },
+  { value: 'oracle', label: 'Oracle career site', boardHint: 'From https://company.fa.us2.oraclecloud.com/…/sites/SiteName, enter company.fa.us2/SiteName.' },
+  { value: 'eightfold', label: 'Eightfold career site', boardHint: 'The part before .eightfold.ai in the address.' },
+  { value: 'rippling', label: 'Rippling company board', address: 'ats.rippling.com/' },
+  { value: 'amazon', label: 'Amazon job search' },
   { value: 'himalayas', label: 'Himalayas remote job search' },
 ]
-const EMPTY_BOARD = { company: '', board: '', title_keywords: [], locations: [] }
+const EMPTY_BOARD = { company: '', board: '', country: '', search: '', title_keywords: [], locations: [] }
 const EMPTY_SEARCH = { queries: [], country: '', title_keywords: [], locations: [] }
+const SEARCHES = ['himalayas', 'amazon']
+const WITH_COUNTRY = ['smartrecruiters', 'oracle', 'eightfold']
+const emptyConfig = (collector) => (SEARCHES.includes(collector) ? EMPTY_SEARCH : EMPTY_BOARD)
 
 export default function JobSources() {
-  const { data, error, loading, retry } = useApi(getJobSources)
+  const { data: all, error, loading, retry } = useApi(getJobSources)
+  const data = all?.filter((source) => source.collector !== 'manual') // Saved jobs: nothing to set.
   const [editing, setEditing] = useState(null) // null, 'new' or a source id
 
   const handleSaved = () => {
@@ -65,12 +77,13 @@ export default function JobSources() {
 function SourceRow({ source, onEdit, onChanged }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
+  const [deleting, setDeleting] = useState(false)
 
-  const toggle = async () => {
+  const run = async (action) => {
     setBusy(true)
     setError(null)
     try {
-      await updateJobSource(source.id, { is_active: !source.is_active })
+      await action()
       onChanged()
     } catch (cause) {
       setError(cause.message)
@@ -96,10 +109,27 @@ function SourceRow({ source, onEdit, onChanged }) {
         <button type="button" className="btn" aria-label={`Edit ${source.name}`} title="Edit" onClick={onEdit}>
           <Pencil size={15} aria-hidden="true" />
         </button>
-        <button type="button" className="btn" disabled={busy} aria-label={`${source.is_active ? 'Pause' : 'Resume'} ${source.name}`} onClick={toggle}>
+        <button type="button" className="btn" disabled={busy} aria-label={`${source.is_active ? 'Pause' : 'Resume'} ${source.name}`} onClick={() => run(() => updateJobSource(source.id, { is_active: !source.is_active }))}>
           {source.is_active ? 'Pause' : 'Resume'}
         </button>
+        <button type="button" className="btn" disabled={busy} aria-label={`Delete ${source.name}`} title="Delete" onClick={() => setDeleting(true)}>
+          <Trash2 size={15} aria-hidden="true" />
+        </button>
       </div>
+      {deleting && (
+        <ConfirmDialog
+          title={`Delete ${source.name}?`}
+          confirmLabel="Delete source"
+          danger
+          busy={busy}
+          error={error}
+          onConfirm={() => run(() => deleteJobSource(source.id))}
+          onCancel={() => setDeleting(false)}
+        >
+          Its jobs will be deleted too. Jobs you saved, applied to, emailed about or tailored a resume for are kept. To
+          only stop collecting, use Pause.
+        </ConfirmDialog>
+      )}
     </div>
   )
 }
@@ -107,7 +137,7 @@ function SourceRow({ source, onEdit, onChanged }) {
 function SourceForm({ source, onSaved, onCancel }) {
   const [collector, setCollector] = useState(source?.collector ?? 'greenhouse')
   const [config, setConfig] = useState({
-    ...((source?.collector ?? 'greenhouse') === 'himalayas' ? EMPTY_SEARCH : EMPTY_BOARD),
+    ...emptyConfig(source?.collector),
     ...source?.config,
   })
   const [saving, setSaving] = useState(false)
@@ -116,7 +146,7 @@ function SourceForm({ source, onSaved, onCancel }) {
 
   const changeType = (value) => {
     setCollector(value)
-    setConfig(value === 'himalayas' ? EMPTY_SEARCH : EMPTY_BOARD)
+    setConfig(emptyConfig(value))
     setError(null)
   }
 
@@ -151,6 +181,11 @@ function SourceForm({ source, onSaved, onCancel }) {
     </Field>
   )
 
+  const country = field('country', 'Country code', {
+    maxLength: 2,
+    hint: 'Two capital letters, such as IN. Empty means any country.',
+  })
+
   return (
     <form onSubmit={handleSubmit} noValidate className={source ? '' : 'panel mb-4 p-5'}>
       <h3 className="mb-4 font-medium">{source ? `Edit ${source.name}` : 'Add a job source'}</h3>
@@ -170,15 +205,18 @@ function SourceForm({ source, onSaved, onCancel }) {
             </Field>
           </div>
         )}
-        {collector === 'himalayas' ? (
+        {SEARCHES.includes(collector) ? (
           <>
             {field('queries', 'Search for', { tags: true, hint: 'Up to 5 searches, such as python developer.' })}
-            {field('country', 'Country code', { maxLength: 2, hint: 'Two capital letters, such as IN. Empty means any country.' })}
+            {country}
           </>
         ) : (
           <>
             {field('company', 'Company name')}
-            {field('board', 'Board name', { disabled: Boolean(source), hint: `The part after ${type.address} in the board's address.` })}
+            {field('board', 'Board name', { disabled: Boolean(source), hint: type.boardHint ?? `The part after ${type.address} in the board's address.` })}
+            {WITH_COUNTRY.includes(collector) && country}
+            {['workday', 'eightfold'].includes(collector) &&
+              field('search', 'Search for', { hint: 'Such as software engineer. Useful for companies with very many open jobs.' })}
           </>
         )}
         {field('title_keywords', 'Keep titles containing', { tags: true, hint: 'Any of these words. Empty keeps all.' })}

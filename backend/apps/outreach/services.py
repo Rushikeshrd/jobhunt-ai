@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import timedelta
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 Status = OutreachEmail.Status
 UNSENT = (Status.DRAFT, Status.FAILED)
+FOLLOW_UP_AFTER_DAYS = 4
+MAX_POLITE_FOLLOW_UPS = 2
 STUCK_AFTER = timedelta(minutes=5)
 MIME_TYPES = {
     "pdf": ("application", "pdf"),
@@ -45,7 +48,7 @@ def create_draft(user, job, contact):
         raise ValidationError({"contact": ["This contact works at another company."]})
     _require_sendable(contact)
     kind = writing.kind_for(contact)
-    existing = OutreachEmail.objects.filter(owner=user, job=job, contact=contact, kind=kind, status__in=UNSENT).first()
+    existing = OutreachEmail.objects.filter(owner=user, job=job, contact=contact, kind=kind, follows=None, status__in=UNSENT).first()
     if existing:
         return existing, False
     tailored, resume = recommended_attachment(user, job)
@@ -64,6 +67,54 @@ def create_draft(user, job, contact):
     _attach(email, tailored, resume)
     email.save()
     return email, True
+
+
+def create_follow_up(email):
+    """Return a draft that follows up a sent email, reusing one that has not been sent."""
+    if email.status != Status.SENT:
+        raise Conflict("Only a sent email can be followed up.")
+    first = email.follows or email
+    if first.contact is None:
+        raise ValidationError({"contact": ["This contact has been deleted."]})
+    _require_sendable(first.contact)
+    if first.contact.email != first.recipient_email:
+        raise ValidationError({"contact": ["The contact's address has changed since then. Write a new email instead."]})
+    with transaction.atomic():
+        OutreachEmail.objects.select_for_update().get(pk=first.pk)  # Two clicks must not make two drafts.
+        existing = first.follow_ups.filter(status__in=(*UNSENT, Status.SENDING)).first()
+        if existing:
+            return existing, False
+        subject, body = writing.follow_up_text(first)
+        draft = OutreachEmail(
+            owner=first.owner,
+            job=first.job,
+            contact=first.contact,
+            follows=first,
+            kind=first.kind,
+            recipient_name=first.recipient_name,
+            recipient_email=first.recipient_email,
+            subject=subject,
+            body=body,
+        )
+        if first.tailored_resume or first.resume:
+            _attach(draft, first.tailored_resume, first.resume)
+        draft.save()
+    return draft, True
+
+
+def follow_up_warnings(email):
+    """Reasons to wait, for a follow-up that has not been sent."""
+    warnings = []
+    sent = [email.follows.sent_at, *email.follows.follow_ups.filter(status=Status.SENT).values_list("sent_at", flat=True)]
+    days = (timezone.now() - max(sent)).days
+    if days < FOLLOW_UP_AFTER_DAYS:
+        when = "today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago"
+        warnings.append(f"You last wrote to them {when}. It is usual to wait {FOLLOW_UP_AFTER_DAYS} days or more.")
+    if len(sent) > MAX_POLITE_FOLLOW_UPS:
+        warnings.append(f"You have already followed up {len(sent) - 1} times. Writing to another contact may help more.")
+    if not email.job.is_active:
+        warnings.append("This job is no longer listed, so it may be closed.")
+    return warnings
 
 
 def recommended_attachment(user, job):
@@ -142,6 +193,8 @@ def attached_content(email):
 def suggest_body(email):
     """An AI version of the text. It is returned for review and not saved."""
     _require_unsent(email)
+    if email.follows_id:
+        raise Conflict("Writing with AI is only for first emails.")
     provider = get_provider()
     if provider is None:
         raise AIError("AI is not set up. Add GROQ_API_KEY to .env and restart the backend.")
@@ -176,9 +229,13 @@ def send(email, approved_version):
     try:
         client, account, token = gmail.get_access(email.owner)
         message = build_message(email, account.email, message_file)
+        # Gmail names a conversation after its first message.
+        thread_id = email.follows.gmail_message_id if email.follows else ""
+        if thread_id:
+            _reply_to(message, client, account, token, thread_id)
         handed_over = True
         try:
-            email.gmail_message_id = client.send(token, message)
+            email.gmail_message_id = client.send(token, message, thread_id)
         except GmailAuthError:
             gmail.mark_expired(account)
             raise
@@ -198,6 +255,19 @@ def send(email, approved_version):
     except Exception:  # The email is already sent, which must not be reported as a failure.
         logger.exception("Could not update the application for outreach email %s", email.pk)
     return email
+
+
+def _reply_to(message, client, account, token, original_id):
+    """Let the recipient's mail program group the emails too. Needs permission to read, so it is optional."""
+    if not account.can_read:
+        return
+    try:
+        reference = client.message_id_header(token, original_id)
+    except GmailError:
+        logger.warning("Could not look up the first email of a conversation")
+        return
+    if reference and not re.search(r"\s", reference):
+        message["In-Reply-To"] = message["References"] = reference
 
 
 def _fail(email, message):
@@ -276,7 +346,7 @@ def delete_draft(email):
 def _lock(email):
     return (
         OutreachEmail.objects.select_for_update(of=("self",))
-        .select_related("owner__profile", "owner__preferences", "job__company", "contact", "resume", "tailored_resume__job__company")
+        .select_related("owner__profile", "owner__preferences", "job__company", "contact", "follows", "resume", "tailored_resume__job__company")
         .get(pk=email.pk)
     )
 
@@ -287,5 +357,5 @@ def _require_unsent(email):
 
 
 def _require_sendable(contact):
-    if contact.verification_status not in Contact.SENDABLE_STATUSES:
-        raise ValidationError({"contact": ["Only contacts with a verified or public email can be emailed."]})
+    if not contact.can_email:
+        raise ValidationError({"contact": ["This contact has no email, or the address is known not to work."]})

@@ -41,9 +41,13 @@ AI_PROVIDERS = {
     },
 }
 
-# Contact discovery. An empty key leaves only contacts the user adds.
-CONTACT_PROVIDER = os.environ.get("CONTACT_PROVIDER") or "hunter"
-CONTACT_PROVIDERS = {"hunter": {"api_key": os.environ.get("HUNTER_API_KEY", "").strip()}}
+# Contact discovery. Providers without a key are skipped; with none, only contacts the user adds are available.
+CONTACT_PROVIDERS = {
+    "hunter": {"api_key": os.environ.get("HUNTER_API_KEY", "").strip()},
+    "apollo": {"api_key": os.environ.get("APOLLO_API_KEY", "").strip()},
+    "skrapp": {"api_key": os.environ.get("SKRAPP_API_KEY", "").strip()},
+}
+CONTACT_PROVIDER_ORDER = env_list("CONTACT_PROVIDER_ORDER") or list(CONTACT_PROVIDERS)
 
 # Sending through Gmail. Without a client ID and secret, emails can be drafted but not sent.
 GOOGLE_OAUTH = {

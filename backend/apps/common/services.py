@@ -2,6 +2,7 @@ from django.conf import settings
 
 from apps.applications.models import Application
 from apps.jobs.models import Job
+from apps.jobs.services import RECENT_DAYS, posted_within
 from apps.matching.models import JobMatch
 from apps.outreach.models import OutreachEmail
 
@@ -13,7 +14,7 @@ def dashboard_summary(user):
         "relevant_jobs": JobMatch.objects.filter(
             owner=user,
             is_recommended=True,
-            job__is_active=True,
+            job__in=posted_within(Job.objects.filter(is_active=True), RECENT_DAYS),
             score__gte=settings.RELEVANT_MATCH_THRESHOLD,
         ).count(),
         "saved_jobs": applications.filter(status=Application.Status.SAVED).count(),

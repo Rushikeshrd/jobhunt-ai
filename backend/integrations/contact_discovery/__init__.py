@@ -1,16 +1,20 @@
 from django.conf import settings
 
+from .apollo import ApolloProvider
 from .base import ContactError, ContactProvider, EmailOptOut, FoundContact
 from .hunter import HunterProvider
+from .skrapp import SkrappProvider
 
-PROVIDERS = {"hunter": HunterProvider}
+PROVIDERS = {provider.key: provider for provider in (HunterProvider, ApolloProvider, SkrappProvider)}
 
-__all__ = ["ContactError", "ContactProvider", "EmailOptOut", "FoundContact", "get_provider"]
+__all__ = ["PROVIDERS", "ContactError", "ContactProvider", "EmailOptOut", "FoundContact", "get_providers"]
 
 
-def get_provider():
-    """The configured provider, or None when no key is set."""
-    key = settings.CONTACT_PROVIDERS.get(settings.CONTACT_PROVIDER, {}).get("api_key")
-    if settings.CONTACT_PROVIDER not in PROVIDERS or not key:
-        return None
-    return PROVIDERS[settings.CONTACT_PROVIDER](key)
+def get_providers():
+    """The providers whose keys are set, in the order they should be tried."""
+    providers = []
+    for name in dict.fromkeys(settings.CONTACT_PROVIDER_ORDER):
+        credentials = settings.CONTACT_PROVIDERS.get(name)
+        if name in PROVIDERS and credentials and all(credentials.values()):
+            providers.append(PROVIDERS[name](**credentials))
+    return providers

@@ -4,22 +4,14 @@ A search uses 1 credit and a verification 0.5. Repeating a search in the same bi
 """
 
 import logging
-import re
-from datetime import date, timedelta
 
-import requests
-
-from .base import INVALID, PUBLIC, UNVERIFIED, VERIFIED, ContactError, ContactProvider, EmailOptOut, FoundContact
+from .base import ContactError, ContactProvider, EmailOptOut, FoundContact, is_hiring_inbox, judge, parse_date
 
 logger = logging.getLogger(__name__)
 
 URL = "https://api.hunter.io/v2/"
-TIMEOUT = (5, 30)
 LIMIT = 10  # The free plan's maximum, and what one credit covers.
-MAX_VERIFICATION_AGE = timedelta(days=180)  # People leave; an old check says little.
 DEPARTMENTS = {"hr": "hr", "employee": "it"}  # Hunter files software engineers under "it".
-_HIRING_INBOX = re.compile(r"(career|job|recruit|talent|hiring|^hr$|^hr[._-])", re.I)
-_NOT_FOR_HIRING = re.compile(r"accommodat|accessib", re.I)
 
 
 class HunterProvider(ContactProvider):
@@ -29,18 +21,14 @@ class HunterProvider(ContactProvider):
     def suggest_domains(self, company):
         items = self._get("domains-suggestion", query=company[:100], limit=5)
         if not isinstance(items, list):
-            raise ContactError("Hunter returned an unexpected answer. Try again.")
+            raise self._unexpected()
         return [{"name": item.get("name") or "", "domain": item["domain"]} for item in items if item.get("domain")]
 
     def search(self, domain, contact_type):
         found = self._search(domain, type="personal", department=DEPARTMENTS[contact_type])
         if not found and contact_type == "hr":
             # Smaller companies often publish only a shared hiring address.
-            found = [
-                contact
-                for contact in self._search(domain, type="generic")
-                if _HIRING_INBOX.search(local := contact.email.split("@")[0]) and not _NOT_FOR_HIRING.search(local)
-            ]
+            found = [contact for contact in self._search(domain, type="generic") if is_hiring_inbox(contact.email)]
             for contact in found:
                 contact.name, contact.designation = "", "Shared hiring inbox"
         return found
@@ -65,7 +53,7 @@ class HunterProvider(ContactProvider):
 
     def verify(self, email):
         data = self._get("email-verifier", email=email)
-        self._check_same((data.get("email") or "").lower(), email.lower())
+        self._check_same(data.get("email"), email)
         # The verifier reports the status itself, not inside "verification".
         verification = {**(data.get("verification") or {}), "status": data.get("status")}
         return self._contact(data | {"verification": verification}, email, None)
@@ -74,7 +62,14 @@ class HunterProvider(ContactProvider):
         source = next(
             (s.get("uri") for s in item.get("sources") or [] if s.get("still_on_page") is not False and s.get("uri")), ""
         )
-        status, note = _status(item.get("verification") or {}, item.get("provenance"), source)
+        verification = item.get("verification") or {}
+        status, note = judge(
+            self.label,
+            verification.get("status"),
+            parse_date(verification.get("date")),
+            source,
+            inferred=item.get("provenance") == "inferred",
+        )
         return FoundContact(
             email=email.lower(),
             status=status,
@@ -85,31 +80,13 @@ class HunterProvider(ContactProvider):
             source_url=source,
         )
 
-    def _check_same(self, received, requested):
-        if received != requested:
-            raise ContactError(f"Hunter answered for {received or 'nothing'} instead of {requested}, so nothing was saved.")
-
     def _get(self, path, **params):
-        try:
-            response = requests.get(
-                URL + path,
-                params=params,
-                headers={"X-API-KEY": self.api_key, "User-Agent": "contact-lookup/1.0"},
-                timeout=TIMEOUT,
-                allow_redirects=False,
-            )
-        except requests.Timeout as exc:
-            raise ContactError("Hunter took too long to respond. Try again.") from exc
-        except requests.RequestException as exc:
-            raise ContactError("Could not connect to Hunter.") from exc
+        response = self._send("GET", URL + path, {"X-API-KEY": self.api_key}, params=params)
         if response.status_code != 200:
             raise self._error(response)
-        try:
-            data = response.json()["data"]
-        except (ValueError, KeyError, TypeError) as exc:
-            raise ContactError("Hunter returned an unexpected answer. Try again.") from exc
+        data = self._json(response).get("data")
         if not isinstance(data, dict | list):
-            raise ContactError("Hunter returned an unexpected answer. Try again.")
+            raise self._unexpected()
         return data
 
     def _error(self, response):
@@ -136,33 +113,3 @@ class HunterProvider(ContactProvider):
             return ContactError("Hunter could not use these details. Check the company website and the name.")
         return ContactError(f"Hunter returned an error (HTTP {status}). Try again later.")
 
-
-def _status(verification, provenance, source):
-    """Decide how far an address can be trusted. A guessed address is never verified by its pattern alone."""
-    status = verification.get("status")
-    if status == "invalid":
-        return INVALID, "Hunter reports that this address does not accept mail."
-    if status == "disposable":
-        return INVALID, "This is a disposable address."
-    checked = _date(verification.get("date"))
-    if status == "valid" and checked and date.today() - checked <= MAX_VERIFICATION_AGE:
-        return VERIFIED, f"The mail server confirmed this address on {checked:%d %b %Y}."
-
-    if status == "valid":
-        doubt = f"Last confirmed on {checked:%d %b %Y}, which is too long ago." if checked else "The date of the last check is unknown."
-    elif status == "accept_all":
-        doubt = "The company's mail server accepts every address, so this one cannot be confirmed."
-    else:
-        doubt = "Delivery is not confirmed."
-    if source and provenance != "inferred":
-        return PUBLIC, f"Published on a web page. {doubt}"
-    if provenance == "inferred":
-        return UNVERIFIED, f"Guessed from the company's email pattern. {doubt}"
-    return UNVERIFIED, doubt
-
-
-def _date(value):
-    try:
-        return date.fromisoformat(value or "")
-    except (ValueError, TypeError):
-        return None

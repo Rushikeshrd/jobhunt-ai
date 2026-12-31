@@ -65,7 +65,13 @@ cd backend
 .venv\Scripts\python manage.py collect_jobs
 ```
 
+The starter list has over 110 companies, from startups to Amazon, Microsoft and JPMorgan Chase. Collecting all of them takes a few minutes. The button reads four at a time, so it is faster than the command.
+
 You can also use **Collect jobs** on the All Jobs page, and add or edit sources in Settings. `collect_jobs --source lever-zeta` collects one source. The command exits with an error if any source fails, so it can be scheduled later with Windows Task Scheduler.
+
+### Jobs from LinkedIn, Naukri and other sites
+
+Use **Save a job** on the All Jobs page. That page also has a bookmark that fills in the form from the job you are viewing. See [job sources](docs/JOB_SOURCES.md).
 
 ## Match scores
 
@@ -85,7 +91,9 @@ See [tailoring](docs/TAILORING.md) for what is sent and how suggestions are chec
 
 ## Find contacts
 
-Open a job and choose **Find contacts**. Confirm the company's website, then use **Find HR contacts with Hunter** or **Find employees with Hunter**. Searching needs a Hunter.io key: set `HUNTER_API_KEY` in `.env` and restart the backend. You can add contacts manually without one. See [contacts](docs/CONTACTS.md) for credits and what each status means.
+Open a job and choose **Find contacts**. Confirm the company's website, then use **Find HR contacts** or **Find employees**. Searching needs a key from at least one of Hunter, Apollo or Skrapp. With several, the next is tried when one has no credits left or finds nobody. Set the keys in `.env` and restart the backend. You can add contacts manually without one. See [contacts](docs/CONTACTS.md) for credits and what each status means.
+
+Everyone you save is listed under **Contacts**, by company, so you can write to them again without another search.
 
 ## Send emails
 

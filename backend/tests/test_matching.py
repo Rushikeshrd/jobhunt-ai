@@ -1,6 +1,8 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from apps.applications.models import Application
@@ -217,6 +219,15 @@ class MatchApiTests(APITestCase):
         ]:
             self.assertEqual(len(self.jobs(**params)), expected, params)
         self.assertEqual(self.client.get("/api/jobs/?sort=bad").status_code, 400)
+
+    def test_posted_within(self):
+        now = timezone.now()
+        make_job(title="New", posted_at=now - timedelta(days=5))
+        make_job(title="Old", posted_at=now - timedelta(days=200))
+        make_job(title="No date")
+        self.assertEqual({j["title"] for j in self.jobs(posted_within=30)}, {"New", "No date"})
+        self.assertEqual(len(self.jobs()), 3)
+        self.assertEqual(self.client.get("/api/jobs/?posted_within=any").status_code, 400)
 
     def test_other_users_data_is_hidden(self):
         job, other = make_job(), User.objects.create(username="other")

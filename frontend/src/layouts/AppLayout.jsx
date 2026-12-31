@@ -1,4 +1,4 @@
-import { BriefcaseBusiness, ClipboardList, FileText, LayoutDashboard, Mail, Settings } from 'lucide-react'
+import { BriefcaseBusiness, ClipboardList, FileText, LayoutDashboard, Mail, Settings, Users } from 'lucide-react'
 import { NavLink, Outlet } from 'react-router-dom'
 
 const NAV_ITEMS = [
@@ -6,6 +6,7 @@ const NAV_ITEMS = [
   { to: '/jobs', label: 'All Jobs', icon: BriefcaseBusiness },
   { to: '/resumes', label: 'My Resumes', icon: FileText },
   { to: '/applications', label: 'Applications', icon: ClipboardList },
+  { to: '/contacts', label: 'Contacts', icon: Users },
   { to: '/outreach', label: 'Outreach History', icon: Mail },
   { to: '/settings', label: 'Settings', icon: Settings },
 ]

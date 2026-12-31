@@ -3,18 +3,24 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.jobs.models import Job
-from integrations.contact_discovery import ContactError, get_provider
+from apps.jobs.models import Company, Job
+from integrations.contact_discovery import ContactError, get_providers
 
 from . import services
 from .models import Contact, ContactSearch
 from .serializers import (
     ContactSearchSerializer,
     ContactSerializer,
+    DirectoryCompanySerializer,
+    DirectoryContactSerializer,
     DomainSerializer,
     NewContactSerializer,
     SearchRequestSerializer,
 )
+
+
+def provider_options():
+    return [{"key": provider.key, "label": provider.label} for provider in get_providers()]
 
 
 class ContactAPIView(APIView):
@@ -37,15 +43,32 @@ class ContactAPIView(APIView):
         return serializer.validated_data
 
 
+class ContactDirectoryView(ContactAPIView):
+    """Every saved contact, grouped by company."""
+
+    def get(self, request):
+        return Response(
+            {
+                "providers": provider_options(),
+                "companies": DirectoryCompanySerializer(services.directory(request.user), many=True).data,
+                "company_names": Company.objects.order_by("name").values_list("name", flat=True),
+            }
+        )
+
+    def post(self, request):
+        values = self.validated(DirectoryContactSerializer)
+        contact = services.add_to_directory(request.user, values.pop("company"), values)
+        return Response(ContactSerializer(contact).data, status=status.HTTP_201_CREATED)
+
+
 class JobContactsView(ContactAPIView):
     def get(self, request, pk):
         job = self.get_job(pk)
-        provider = get_provider()
         own = {"owner": request.user, "company": job.company}
-        contacts = services.rank_contacts(Contact.objects.filter(**own), job)
+        contacts = services.rank_contacts(services.with_last_email(Contact.objects.filter(**own), job), job)
         return Response(
             {
-                "provider": provider.label if provider else None,
+                "providers": provider_options(),
                 "domain": job.company.domain,
                 "likely_domain": services.likely_domain(job),
                 "searches": ContactSearchSerializer(ContactSearch.objects.filter(**own), many=True).data,
@@ -70,9 +93,11 @@ class CompanyDomainView(ContactAPIView):
 
 class ContactSearchView(ContactAPIView):
     def post(self, request, pk):
-        contact_type = self.validated(SearchRequestSerializer)["contact_type"]
-        search = services.search_contacts(request.user, self.get_job(pk).company, contact_type)
-        return Response(ContactSearchSerializer(search).data)
+        values = self.validated(SearchRequestSerializer)
+        search, problems = services.search_contacts(
+            request.user, self.get_job(pk).company, values["contact_type"], values["provider"]
+        )
+        return Response({**ContactSearchSerializer(search).data, "problems": problems})
 
 
 class ContactDetailView(ContactAPIView):
@@ -84,6 +109,16 @@ class ContactDetailView(ContactAPIView):
 class ContactVerifyView(ContactAPIView):
     def post(self, request, contact_id):
         return Response(ContactSerializer(services.verify_contact(self.get_contact(contact_id))).data)
+
+
+class ContactBouncedView(ContactAPIView):
+    """POST reports a bounce and DELETE undoes it."""
+
+    def post(self, request, contact_id):
+        return Response(ContactSerializer(services.set_bounced(self.get_contact(contact_id), True)).data)
+
+    def delete(self, request, contact_id):
+        return Response(ContactSerializer(services.set_bounced(self.get_contact(contact_id), False)).data)
 
 
 class ContactFindEmailView(ContactAPIView):

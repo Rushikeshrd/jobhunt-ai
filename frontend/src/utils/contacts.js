@@ -5,7 +5,12 @@ const STATUSES = {
   invalid: { label: 'Invalid', className: 'bg-red-50 text-red-800' },
   not_found: { label: 'No email', className: 'bg-neutral-100 text-neutral-700' },
 }
-export const contactStatus = (contact) => STATUSES[contact.verification_status]
+const BOUNCED = { label: 'Bounced', className: 'bg-red-50 text-red-800' }
+const CANNOT_CONFIRM = { label: 'Checked, cannot confirm', className: 'bg-amber-50 text-amber-800' }
+export const contactStatus = (contact) => {
+  if (contact.bounced_at) return BOUNCED
+  return contact.cannot_confirm ? CANNOT_CONFIRM : STATUSES[contact.verification_status]
+}
 
 export const CONTACT_TYPES = [
   {

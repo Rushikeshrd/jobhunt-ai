@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from rest_framework import serializers
 
 from apps.applications.models import Application
@@ -5,9 +7,10 @@ from apps.matching.models import JobMatch
 from apps.profiles.models import WorkMode
 from apps.profiles.serializers import StringListField
 from integrations.job_sources import COLLECTORS
-from integrations.job_sources.base import SourceError
+from integrations.job_sources.base import COUNTRIES, SourceError
 
 from .models import Job, JobSource
+from .normalize import source_slug
 
 
 class FilterConfigSerializer(serializers.Serializer):
@@ -20,17 +23,63 @@ class FilterConfigSerializer(serializers.Serializer):
 class BoardConfigSerializer(FilterConfigSerializer):
     company = serializers.CharField(max_length=200)
     # Used in a web address, so only plain characters are allowed.
-    board = serializers.RegexField(r"^[A-Za-z0-9_-]{1,100}$", error_messages={"invalid": "Use the name from the board's web address."})
+    board = serializers.RegexField(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$", error_messages={"invalid": "Use the name from the board's web address."})
+
+
+class CountryField(serializers.RegexField):
+    def __init__(self, **kwargs):
+        super().__init__(r"^[A-Z]{2}$", required=False, allow_blank=True, default="", **kwargs)
+
+
+class CountryBoardConfigSerializer(BoardConfigSerializer):
+    country = CountryField()
+
+
+class WorkdayConfigSerializer(BoardConfigSerializer):
+    board = serializers.RegexField(
+        r"^[a-z0-9_-]{1,60}\.wd\d{1,4}/[A-Za-z0-9_-]{1,60}$",
+        error_messages={"invalid": "Use the form company.wd5/SiteName, from the career site's web address."},
+    )
+    search = serializers.CharField(required=False, allow_blank=True, default="", max_length=100)
+
+
+class CareerSiteConfigSerializer(CountryBoardConfigSerializer):
+    def validate_country(self, value):
+        if value and value not in COUNTRIES:
+            raise serializers.ValidationError(f"Use one of {', '.join(COUNTRIES)}, or leave it empty.")
+        return value
+
+
+class OracleConfigSerializer(CareerSiteConfigSerializer):
+    board = serializers.RegexField(
+        r"^[a-z0-9-]{1,40}(\.[a-z0-9-]{1,20}){1,3}/[A-Za-z0-9_-]{1,60}$",
+        error_messages={"invalid": "Use the form company.fa.us2/SiteName, from the career site's web address."},
+    )
+
+
+class EightfoldConfigSerializer(CareerSiteConfigSerializer):
+    search = serializers.CharField(required=False, allow_blank=True, default="", max_length=100)
+    # Part of the site's host name, so no dots.
+    board = serializers.RegexField(
+        r"^[A-Za-z0-9][A-Za-z0-9-]{0,60}$", error_messages={"invalid": "Use the name from the board's web address."}
+    )
 
 
 class SearchConfigSerializer(FilterConfigSerializer):
     queries = StringListField(min_length=1, max_length=5)
-    country = serializers.RegexField(r"^[A-Z]{2}$", required=False, allow_blank=True, default="")
+    country = CountryField()
 
 
 CONFIG_SERIALIZERS = {
     "greenhouse": BoardConfigSerializer,
     "lever": BoardConfigSerializer,
+    "ashby": BoardConfigSerializer,
+    "smartrecruiters": CountryBoardConfigSerializer,
+    "workday": WorkdayConfigSerializer,
+    "oracle": OracleConfigSerializer,
+    "eightfold": EightfoldConfigSerializer,
+    "rippling": BoardConfigSerializer,
+    "amazon": SearchConfigSerializer,
     "himalayas": SearchConfigSerializer,
 }
 
@@ -59,7 +108,7 @@ class JobSourceSerializer(serializers.ModelSerializer):
         extra_kwargs = {"config": {"required": True}}
 
     def get_collector_label(self, source):
-        return COLLECTORS[source.collector].label
+        return COLLECTORS[source.collector].label if source.collector in COLLECTORS else source.name
 
     def validate(self, attrs):
         collector = self.instance.collector if self.instance else attrs["collector"]
@@ -73,7 +122,7 @@ class JobSourceSerializer(serializers.ModelSerializer):
         attrs["config"] = dict(config.validated_data)
 
         board = attrs["config"].get("board")
-        slug = f"{collector}-{board.lower().replace('_', '-')}"[:50] if board else collector
+        slug = source_slug(collector, board)
         if self.instance:
             if slug != self.instance.slug:
                 raise serializers.ValidationError({"config": {"board": ["The board cannot be changed. Add a new source."]}})
@@ -90,7 +139,7 @@ class JobSourceSerializer(serializers.ModelSerializer):
         if "board" in validated_data["config"]:
             collector = COLLECTORS[validated_data["collector"]](validated_data["config"])
             try:
-                next(iter(collector.fetch()), None)
+                collector.check()
             except SourceError as exc:
                 raise serializers.ValidationError({"config": {"board": [str(exc)]}}) from exc
         return super().create(validated_data)
@@ -121,6 +170,7 @@ class JobListSerializer(serializers.ModelSerializer):
     match = serializers.SerializerMethodField()
     application_status = serializers.CharField(read_only=True, allow_null=True)
     application_id = serializers.UUIDField(read_only=True, allow_null=True)
+    contact_count = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Job
@@ -144,6 +194,7 @@ class JobListSerializer(serializers.ModelSerializer):
             "match",
             "application_status",
             "application_id",
+            "contact_count",
         ]
 
     def get_match(self, job):
@@ -171,11 +222,28 @@ class JobFilterSerializer(serializers.Serializer):
     work_mode = serializers.ChoiceField(choices=WorkMode.choices, required=False, allow_blank=True)
     max_experience = serializers.IntegerField(required=False, min_value=0, max_value=60)
     min_score = serializers.IntegerField(required=False, min_value=0, max_value=100)
+    posted_within = serializers.IntegerField(required=False, min_value=1, max_value=3650)
     status = serializers.ChoiceField(
         choices=[("none", "Not tracked"), *Application.Status.choices], required=False, allow_blank=True
     )
     source = serializers.UUIDField(required=False)
     sort = serializers.ChoiceField(choices=["match", "latest", "company"], default="match")
+
+
+class SaveJobSerializer(serializers.Serializer):
+    """A job the user found on another site."""
+
+    url = serializers.URLField(max_length=2000)
+    title = serializers.CharField(max_length=300)
+    company = serializers.CharField(max_length=200)
+    location = serializers.CharField(max_length=300, required=False, allow_blank=True)
+    work_mode = serializers.ChoiceField(choices=WorkMode.choices, required=False, allow_blank=True)
+    description = serializers.CharField(max_length=50000, required=False, allow_blank=True)
+
+    def validate_url(self, url):
+        if urlsplit(url).scheme not in ("http", "https"):
+            raise serializers.ValidationError("Enter a link that starts with https://.")
+        return url
 
 
 class ApplicationStatusSerializer(serializers.Serializer):

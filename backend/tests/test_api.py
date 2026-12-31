@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.db import OperationalError
@@ -91,14 +92,15 @@ class DashboardTests(APITestCase):
         user = get_local_user()
         other = User.objects.create(username="other")
         saved, interviewing, inactive = make_job(), make_job(), make_job(is_active=False)
+        old = make_job(posted_at=timezone.now() - timedelta(days=200))
         Application.objects.create(owner=user, job=saved)
         Application.objects.create(owner=user, job=interviewing, status="interview", applied_at=timezone.now())
         Application.objects.create(owner=other, job=saved)
-        for owner, job, score in [(user, saved, 60), (user, interviewing, 59), (user, inactive, 90), (other, saved, 95)]:
+        for owner, job, score in [(user, saved, 60), (user, interviewing, 59), (user, inactive, 90), (user, old, 90), (other, saved, 95)]:
             JobMatch.objects.create(owner=owner, job=job, resume=make_resume(owner), score=score, is_recommended=True)
 
         data = self.summary()
-        self.assertEqual(data["total_jobs"], 2)
+        self.assertEqual(data["total_jobs"], 3)
         self.assertEqual(data["relevant_jobs"], 1)
         self.assertEqual(data["saved_jobs"], 1)
         self.assertEqual(data["applications_submitted"], 1)

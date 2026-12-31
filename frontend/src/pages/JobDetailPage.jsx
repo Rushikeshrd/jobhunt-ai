@@ -13,11 +13,15 @@ import useApi from '../hooks/useApi'
 import { getJob } from '../services/api'
 import { formatDate, formatDateTime } from '../utils/format'
 
+const NAMED_SITES = ['Himalayas', 'LinkedIn', 'Naukri']
+const NEVER_CHECKED = ['LinkedIn', 'Naukri', 'Added by you']
+
 export default function JobDetailPage() {
   const { id } = useParams()
   const navigate = useNavigate()
   const load = useCallback((signal) => getJob(id, signal), [id])
   const { data: job, error, loading, retry } = useApi(load)
+  const neverChecked = NEVER_CHECKED.includes(job?.source)
   // Going back keeps the search and page; a directly opened link has no history.
   const goBack = () => (window.history.state?.idx > 0 ? navigate(-1) : navigate('/jobs'))
 
@@ -37,7 +41,7 @@ export default function JobDetailPage() {
               <p className="mt-1">{job.company}</p>
               <JobFacts job={job} />
               <p className="mt-1 text-xs text-neutral-600">
-                {job.posted_at && `Posted ${formatDate(job.posted_at)} · `}Source: {job.source} · Last checked{' '}
+                {job.posted_at && `Posted ${formatDate(job.posted_at)} · `}Source: {job.source} · {neverChecked ? 'Added' : 'Last checked'}{' '}
                 {formatDateTime(job.last_collected_at)}
               </p>
             </div>
@@ -45,17 +49,19 @@ export default function JobDetailPage() {
               <JobStatusSelect job={job} />
               <Link className="btn" to="#contacts" replace>
                 <Users size={15} aria-hidden="true" />
-                Find contacts
+                {job.contact_count > 0 ? 'View contacts' : 'Find contacts'}
               </Link>
               <a className="btn btn-primary" href={job.application_url} target="_blank" rel="noopener noreferrer">
-                Apply on {job.source === 'Himalayas' ? 'Himalayas' : 'company page'}
+                Apply on {NAMED_SITES.includes(job.source) ? job.source : 'company page'}
                 <ExternalLink size={15} aria-hidden="true" />
               </a>
             </div>
           </header>
           {!job.is_active && (
             <p className="mb-6 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-              This job is no longer listed by its source, or no longer fits your source filters.
+              {neverChecked
+                ? 'This job was added over 45 days ago, so it is hidden from All Jobs. It may have closed.'
+                : 'This job is no longer listed by its source, or no longer fits your source filters.'}
             </p>
           )}
           <MatchPanel matches={job.matches} />
@@ -63,7 +69,10 @@ export default function JobDetailPage() {
           <ContactsPanel key={job.id} job={job} />
           <h2 className="mb-3 font-medium">Job description</h2>
           <div className="panel p-6 text-sm leading-relaxed break-words whitespace-pre-line">
-            {job.description || 'The source did not provide a description.'}
+            {job.description ||
+              (neverChecked
+                ? 'No description yet. Open the job, then add its text with Save a job, using the same link. The match score will improve.'
+                : 'The source did not provide a description.')}
           </div>
         </article>
       )}

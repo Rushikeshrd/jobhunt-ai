@@ -108,6 +108,16 @@ Real website suggestions work with the configured key.
 
 **Not verified:** a real contact search, because it uses paid credits. How many contacts it finds for these companies is unknown.
 
+## Added after phase 8: more contact providers
+
+- Apollo and Skrapp beside Hunter, tried in order when one fails, has no credits left or finds nobody
+- Tested only with **simulated** replies built from each provider's documentation. No real request has been made to the two new providers
+
+## Added after phase 8: contact directory
+
+- Contacts page grouped by company, with search, adding by company name, last emailed date and writing emails
+- Saved contact counts in the job list, and a warning before searching a company again
+
 ## Phase 7: completed
 
 - HR emails and referral requests from a template or AI, checked against the attached resume; see [outreach](OUTREACH.md)
@@ -140,14 +150,34 @@ Real website suggestions work with the configured key.
 - All main pages checked at mobile width
 - No known vulnerabilities in the frontend's production packages (`npm audit`, 2026-12-31)
 
+## More job sources: completed (2026-12-31)
+
+- Collectors for Ashby, SmartRecruiters, Workday, Oracle Recruiting, Eightfold, Rippling and Amazon
+- Starter list of 112 companies and Amazon; see [job sources](JOB_SOURCES.md)
+- Save a job from LinkedIn, Naukri or any other site, by form or bookmark
+- Import of jobs from LinkedIn alert emails, with optional permission to read Gmail
+- The Collect jobs button reads four sources at a time
+
+## More job sources: verified
+
+- 196 backend tests pass, including follow-up emails
+- The alert reader found all six jobs in one real LinkedIn email
+- All boards read live. Collecting from the first 93 and Himalayas in the browser took 62 seconds and stored 735 jobs, using a temporary database
+- Browser test of the save form and the bookmark's code, against a stand-in LinkedIn page
+
 ## Not verified with the real service
 
-- A Hunter contact search
+- Collecting from Microsoft: its site was still refusing requests after testing
+- Importing alerts from the real Gmail
+- A follow-up email sent through the real Gmail, and how it is grouped for the recipient
+- The bookmark on the real LinkedIn and Naukri sites
+
+- A contact search with any provider
 - An outreach email with a resume attached, sent through the real Gmail
 
 ## Known limitations
 
-- The app cannot see replies, because it has no permission to read mail.
+- The app does not look for replies. With job alerts allowed, it opens only LinkedIn's alert emails.
 - Hunter files software engineers under its broader IT department, so employee results can include IT support.
 - Contacts are not filtered by country.
 
@@ -155,7 +185,7 @@ Real website suggestions work with the configured key.
 
 - Only skills in the program's list, plus distinctive terms from the resume, are recognized in job text.
 - Preferred salary is not part of the score, since the agreed weights do not include it and few jobs state one.
-- The first recalculation after a server start takes about 4 seconds for 165 jobs; later ones take about half a second.
+- The first recalculation after a server start takes about 14 seconds for 780 jobs (estimated from 168); later ones are much faster.
 
 - Required experience is read from the description by rules, and is left empty when unclear.
 - Most employers do not publish salaries. Work mode is empty when the source does not state it.
@@ -171,4 +201,4 @@ Real website suggestions work with the configured key.
 
 ## Credentials
 
-Everything else works without keys. AI wording needs `GROQ_API_KEY`. Contact search needs `HUNTER_API_KEY`. Sending needs a Google OAuth client; see [outreach](OUTREACH.md).
+Everything else works without keys. AI wording needs `GROQ_API_KEY`. Contact search needs a key from at least one provider; see [contacts](CONTACTS.md). Sending needs a Google OAuth client; see [outreach](OUTREACH.md).

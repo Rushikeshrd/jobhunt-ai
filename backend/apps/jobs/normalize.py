@@ -2,12 +2,36 @@
 
 import hashlib
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 _TRACKING = re.compile(r"^(utm_\w+|gh_src|lever-\w+|source|src|ref|referrer|gclid|fbclid|trk)$", re.I)
 _LEGAL_SUFFIX = re.compile(
     r"\b(private limited|pvt\.? ltd|pvt|limited|ltd|llc|llp|inc|incorporated|corp|corporation|gmbh)\b\.?", re.I
 )
+
+
+def site_url(url):
+    """The plain link to a job on LinkedIn or Naukri, whose addresses carry details of the search."""
+    parts = urlsplit(url.strip())
+    host = (parts.hostname or "").lower()
+    if on_site(host, "linkedin.com"):
+        job_id = parse_qs(parts.query).get("currentJobId", [""])[0]
+        if not job_id.isdecimal():
+            found = re.match(r"/jobs/view/(?:[^/]*-)?(\d+)/?$", parts.path)
+            job_id = found.group(1) if found else ""
+        if job_id:
+            return f"https://www.linkedin.com/jobs/view/{job_id}"
+    elif on_site(host, "naukri.com") and "job-listings-" in parts.path:
+        return f"https://www.naukri.com{parts.path}"
+    return url.strip()
+
+
+def on_site(host, site):
+    return host == site or host.endswith(f".{site}")
+
+
+def source_slug(collector, board=""):
+    return f"{collector}-{re.sub(r'[._/]', '-', board.lower())}"[:50] if board else collector
 
 
 def normalize_url(url):

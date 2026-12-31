@@ -1,6 +1,7 @@
 import logging
 import uuid
 
+from django.db.models import Max, Q
 from django.http import HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -35,12 +36,17 @@ class OutreachAPIView(APIView):
 
     def emails(self):
         services.release_stuck(self.request.user)
-        return OutreachEmail.objects.filter(owner=self.request.user).select_related(
-            "job__company", "contact", "resume", "tailored_resume", "owner__profile", "owner__preferences"
+        followed_up = Max("follow_ups__sent_at", filter=Q(follow_ups__status=OutreachEmail.Status.SENT))
+        return OutreachEmail.objects.filter(owner=self.request.user).annotate(followed_up_at=followed_up).select_related(
+            "job__company", "contact", "follows", "resume", "tailored_resume", "owner__profile", "owner__preferences"
         )
 
     def get_email(self, pk):
         return get_object_or_404(self.emails(), pk=pk)
+
+    def draft_response(self, email, created):
+        data = EmailDetailSerializer(self.get_email(email.pk)).data
+        return Response(data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     def validated(self, serializer_class):
         serializer = serializer_class(data=self.request.data)
@@ -63,9 +69,7 @@ class OutreachListView(OutreachAPIView):
         job = get_object_or_404(Job.objects.select_related("company"), pk=values["job"])
         contact = get_object_or_404(Contact, pk=values["contact"], owner=request.user)
         email, created = services.create_draft(request.user, job, contact)
-        return Response(
-            EmailDetailSerializer(email).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
-        )
+        return self.draft_response(email, created)
 
 
 class OutreachDetailView(OutreachAPIView):
@@ -73,12 +77,19 @@ class OutreachDetailView(OutreachAPIView):
         return Response(EmailDetailSerializer(self.get_email(email_id)).data)
 
     def patch(self, request, email_id):
-        email = services.update_draft(self.get_email(email_id), self.validated(EmailUpdateSerializer))
-        return Response(EmailDetailSerializer(email).data)
+        services.update_draft(self.get_email(email_id), self.validated(EmailUpdateSerializer))
+        return Response(EmailDetailSerializer(self.get_email(email_id)).data)
 
     def delete(self, request, email_id):
         services.delete_draft(self.get_email(email_id))
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class OutreachFollowUpView(OutreachAPIView):
+    """Start a draft that follows up a sent email."""
+
+    def post(self, request, email_id):
+        return self.draft_response(*services.create_follow_up(self.get_email(email_id)))
 
 
 class OutreachSuggestView(OutreachAPIView):
@@ -99,7 +110,7 @@ class GmailView(OutreachAPIView):
         return Response(gmail.status(request.user))
 
     def post(self, request):
-        return Response({"url": gmail.start_connection(request.user)})
+        return Response({"url": gmail.start_connection(request.user, read=request.data.get("read") is True)})
 
     def delete(self, request):
         return Response({"revoked": gmail.disconnect(request.user)})

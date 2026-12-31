@@ -30,11 +30,11 @@ export default function GmailSettings() {
     if (focused && ready) section.current?.scrollIntoView()
   }, [focused, ready])
 
-  const connect = async () => {
+  const connect = async (read) => {
     setBusy(true)
     setNotice(null)
     try {
-      const { url } = await connectGmail()
+      const { url } = await connectGmail(read)
       window.location.assign(url)
     } catch (cause) {
       setNotice({ text: cause.message })
@@ -78,7 +78,7 @@ export default function GmailSettings() {
     <section ref={section} className="panel mt-8 scroll-mt-6 p-5">
       <h2 className="font-medium">Gmail</h2>
       <p className="mt-1 mb-4 text-sm text-neutral-600">
-        Used to send the emails you approve, one at a time. The app gets permission to send, not to read your mail.
+        Used to send the emails you approve, one at a time. Reading LinkedIn job alerts is optional.
       </p>
       {loading && <Skeleton className="h-10" />}
       {error && <ErrorState error={error} onRetry={retry} />}
@@ -92,7 +92,7 @@ export default function GmailSettings() {
           {data.connected && <p>Connected as {data.email}</p>}
           {data.needs_reconnect && <p className="text-red-700">Access to {data.email} has expired.</p>}
           {!data.connected && (
-            <button type="button" className="btn btn-primary" disabled={busy} onClick={connect}>
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={() => connect(false)}>
               {data.needs_reconnect ? 'Connect again' : 'Connect Gmail'}
             </button>
           )}
@@ -105,6 +105,25 @@ export default function GmailSettings() {
             <button type="button" className="btn" disabled={busy} onClick={() => setConfirming(true)}>
               Disconnect
             </button>
+          )}
+        </div>
+      )}
+      {data?.configured && (
+        <div className="mt-4 border-t border-neutral-200 pt-4 text-sm">
+          {data.connected && data.can_read ? (
+            <p>LinkedIn job alerts can be imported from All Jobs.</p>
+          ) : (
+            <>
+              <p className="mb-3 text-neutral-600">
+                To import jobs from LinkedIn&apos;s alert emails, allow the app to read your mail. Google&apos;s permission covers
+                the whole mailbox, but the app opens only emails from LinkedIn Job Alerts, and looks up the ID of an email you follow up
+                on, so the reply joins the same conversation. It cannot change or delete any mail. To
+                withdraw it, choose Disconnect.
+              </p>
+              <button type="button" className="btn" disabled={busy} onClick={() => connect(true)}>
+                Allow reading job alerts
+              </button>
+            </>
           )}
         </div>
       )}

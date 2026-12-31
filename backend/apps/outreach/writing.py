@@ -2,6 +2,8 @@
 
 import re
 
+from django.utils import timezone
+
 from apps.contacts.models import Contact
 from apps.matching.engine import read_candidate
 from apps.matching.services import score_content
@@ -11,6 +13,8 @@ from apps.resumes.tailoring.facts import find_unsupported, resume_text
 MAX_JOB_CHARS = 4000
 MAX_OUTPUT_TOKENS = 1500
 MAX_WORDS = 200
+MAX_BODY = 10000
+QUOTE = re.compile(r"^On [^\n]+, I wrote:\n(?:>[^\n]*(?:\n|$))+", re.M)
 PLACEHOLDER = re.compile(r"\[[^\]\n]{2,40}\]|\{\{?[^}\n]{2,40}\}\}?|<(?:your|name|company)[^>\n]*>", re.I)
 
 SCHEMA = {
@@ -67,6 +71,25 @@ def template_body(user, job, contact, kind, content, applied):
         opening = f"I have applied for {role}." if applied else f"I am interested in {role}."
         closing = "My resume is attached. Could you tell me whether the role is still open and what the next step would be?"
     return compose(user, job, contact, [" ".join(filter(None, [opening, fit])), closing])
+
+
+def follow_up_text(original):
+    """(subject, body) of a short reminder, with the first email quoted below it."""
+    job, contact = original.job, original.contact
+    name = original.owner.profile.full_name
+    if original.kind == "referral":
+        opening = f"I wrote to you about a referral for the {job.title} role at {job.company.name}, and wanted to follow up."
+        closing = "Would you be open to referring me? If this is not something you can do, that is completely fine."
+    else:
+        opening = f"I wrote to you about the {job.title} role at {job.company.name}, and wanted to follow up."
+        closing = "I am still interested. Could you tell me whether the role is still open and what the next step would be?"
+    first_name = contact.name.split()[0] if contact.name else ""
+    body = "\n\n".join([f"Hi {first_name}," if first_name else "Hello,", opening, closing, "\n".join(filter(None, ["Thank you,", name]))])
+    sent = timezone.localtime(original.sent_at)
+    quoted = "\n".join(f"> {line}".rstrip() for line in original.body.strip().splitlines())
+    full = f"{body}\n\nOn {sent.day} {sent:%B %Y}, I wrote:\n{quoted}"
+    subject = original.subject if original.subject.lower().startswith("re:") else f"Re: {original.subject}"
+    return subject[:300], full if len(full) <= MAX_BODY else body
 
 
 def _main_skills(user, job, content, limit=5):
@@ -133,7 +156,7 @@ def find_problems(text, user, job, content):
 def find_warnings(email, user, content):
     """Doubts about the current text, for the user to check before sending."""
     warnings = []
-    body = email.body
+    body = QUOTE.sub("", email.body)  # Already sent, so not a new claim.
     if email.job:
         body = body.replace(email.job.application_url, "")
     lines = body.strip().split("\n")

@@ -22,6 +22,8 @@ class OutreachEmail(OwnedModel):
     contact = models.ForeignKey(
         "contacts.Contact", on_delete=models.SET_NULL, null=True, blank=True, related_name="outreach_emails"
     )
+    # The first email of the conversation, when this one follows it up.
+    follows = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="follow_ups")
     kind = models.CharField(max_length=10, choices=Kind.choices)
     # Copied from the contact, so history stays complete if the contact is deleted.
     recipient_name = models.CharField(max_length=200, blank=True)
@@ -60,6 +62,7 @@ class GmailAccount(OwnedModel):
     email = models.EmailField(blank=True)
     encrypted_token = models.TextField(blank=True, help_text="Refresh token, encrypted with a key from DJANGO_SECRET_KEY")
     needs_reconnect = models.BooleanField(default=False)
+    can_read = models.BooleanField(default=False, help_text="The user also allowed reading, for job alerts")
     pending_state = models.CharField(max_length=100, blank=True)
     pending_verifier = models.CharField(max_length=128, blank=True)
     pending_since = models.DateTimeField(null=True, blank=True)

@@ -19,7 +19,7 @@ Base URL: `http://127.0.0.1:8000/api`. Requests and responses are JSON. There is
 | Field | Meaning |
 |---|---|
 | `total_jobs` | Active jobs collected |
-| `relevant_jobs` | Active jobs whose recommended resume scores at or above the threshold |
+| `relevant_jobs` | Active jobs whose recommended resume scores at or above the threshold, posted in the last 30 days |
 | `saved_jobs` | Applications currently in Saved status |
 | `applications_submitted` | Applications with an applied date, whatever their current status |
 | `emails_sent` | Outreach emails sent |
@@ -105,6 +105,8 @@ Send any subset of the fields above; the response is the full updated object. If
 | Method and path | Purpose |
 |---|---|
 | `GET /jobs/` | Open jobs, best match first, 25 per page. See the filters below |
+| `POST /jobs/` | Save a job found elsewhere: `url`, `title`, `company`, and optional `location`, `work_mode`, `description`. Returns `id` and `created`; an existing link gives 200 |
+| `POST /jobs/import-alerts/` | Add jobs from LinkedIn's alert emails. Returns `emails`, `found`, `created` and `unreadable`. 502 if Gmail cannot be read |
 | `GET /jobs/{id}/` | One job with its plain-text `description` and `matches` for every reviewed resume, including `score_breakdown`. Closed jobs stay available with `is_active: false` |
 | `PUT /jobs/{id}/application/` | Set the application status: `{"status": "saved"}` |
 | `DELETE /jobs/{id}/application/` | Stop tracking a saved job. 409 once it has further history; use the endpoint below instead |
@@ -118,6 +120,7 @@ The list returns `count`, `next`, `previous` and `results`. Unknown experience, 
 | `search` | Words in the title, company or location |
 | `max_experience` | Jobs needing at most this many years. Jobs that do not say are included |
 | `min_score` | 0 to 100 |
+| `posted_within` | Posted in the last this many days. Without a posting date, the day it was added counts. The app asks for 30 unless the user chooses otherwise |
 | `work_mode` | `remote`, `hybrid` or `onsite` |
 | `status` | `none`, `saved`, `applied`, `hr_contacted`, `referral_requested`, `interview`, `rejected` or `offered` |
 | `source` | Source id |
@@ -141,16 +144,19 @@ An application is created by setting a job's status, so there is at most one per
 
 | Method and path | Purpose |
 |---|---|
-| `GET /jobs/{id}/contacts/` | Contacts at the job's company, best first, with `provider` (`null` without a key), `domain`, `likely_domain` and past `searches` |
+| `GET /jobs/{id}/contacts/` | Contacts at the job's company, best first, with `providers` (`key` and `label`, in the order tried; empty without a key), `domain`, `likely_domain` and past `searches` |
 | `POST /jobs/{id}/contacts/` | Add one: `contact_type`, `name`, `designation`, `email`, `profile_url`, `source_url`. The status is set by the server |
 | `GET /jobs/{id}/contacts/domain/` | Suggested websites for the company |
 | `PUT /jobs/{id}/contacts/domain/` | Confirm the company's website: `domain` |
-| `POST /jobs/{id}/contacts/search/` | Search and save: `contact_type` is `hr` or `employee` |
+| `POST /jobs/{id}/contacts/search/` | Search and save: `contact_type` is `hr` or `employee`. Optional `provider` asks only that one. Returns `providers` that answered and `problems` with those that did not |
+| `GET /contacts/` | Every saved contact grouped into `companies`, each with `contacts` and the `jobs` an email could be about; also `providers` and `company_names` |
+| `POST /contacts/` | Add one by company name: `company` and the same fields as above. Creates the company if it is new |
 | `POST /contacts/{id}/verify/` | Check the email again |
+| `POST /contacts/{id}/bounced/` | Report that an email bounced, which blocks the address. `DELETE` undoes it |
 | `POST /contacts/{id}/find-email/` | Look up the email of a named person |
 | `DELETE /contacts/{id}/` | Delete a contact |
 
-`verification_status` is `verified`, `public`, `unverified`, `invalid` or `not_found`; `status_note` gives the reason. `can_email` is true only for the first two.
+`verification_status` is `verified`, `public`, `unverified`, `invalid` or `not_found`; `status_note` gives the reason. `can_email` is true for the first three.
 
 ## Outreach
 
@@ -161,8 +167,11 @@ An application is created by setting a job's status, so there is at most one per
 | `GET /outreach/{id}/` | Full email with `attachment_options`, `warnings` and `previous_emails` |
 | `PATCH /outreach/{id}/` | Change `subject`, `body` or `attachment` (`{"type": "tailored" or "original", "id"}` or `null`) |
 | `DELETE /outreach/{id}/` | Delete an unsent email |
+| `POST /outreach/{id}/follow-up/` | Create a draft that follows up a sent email. Returns 200 with the existing draft if there is one, and 409 if the email was not sent |
 | `POST /outreach/{id}/suggest/` | AI text as `body`. It is not saved |
 | `POST /outreach/{id}/send/` | `{"confirmed": true, "updated_at": "..."}`, with the `updated_at` that was shown. 409 if the email has changed, was sent or is being sent |
+
+`is_follow_up`, `can_follow_up` and `followed_up_at` describe follow-ups. Contacts have `last_email_id`, the email to follow up.
 
 A failed send returns 200 with `status: "failed"` and `error_message`.
 
@@ -170,8 +179,8 @@ A failed send returns 200 with `status: "failed"` and `error_message`.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /gmail/` | `configured`, `connected`, `needs_reconnect` and `email` |
-| `POST /gmail/` | Start connecting. Returns Google's sign-in `url` |
+| `GET /gmail/` | `configured`, `connected`, `needs_reconnect`, `email` and `can_read` |
+| `POST /gmail/` | Start connecting. Returns Google's sign-in `url`. `{"read": true}` also asks to read mail, for job alerts |
 | `DELETE /gmail/` | Disconnect. `revoked` tells whether Google confirmed it |
 | `POST /gmail/test/` | Send a fixed test message to the connected address only |
 | `GET /gmail/callback/` | Google returns here; redirects to Settings |
@@ -180,12 +189,17 @@ A failed send returns 200 with `status: "failed"` and `error_message`.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /job-sources/` | List sources with their last result and error |
+| `GET /job-sources/` | List sources with their last result and error. Saved and imported jobs have sources with `collector: "manual"`, which cannot be changed or collected |
 | `POST /job-sources/` | Add a source: `collector` and `config`. Company boards are checked before saving |
 | `PATCH /job-sources/{id}/` | Change `is_active` or `config` |
+| `DELETE /job-sources/{id}/` | Delete a source and its jobs. Jobs with an application, email or tailored resume are kept as jobs added by hand |
 | `POST /job-sources/{id}/collect/` | Collect now. Returns the source; a failure at the source appears in `last_error` with status 200 |
 
 `config` always accepts `title_keywords` and `locations`; an empty list keeps everything.
 
-- `greenhouse` and `lever`: also `company` and `board`
-- `himalayas`: also `queries` (1 to 5) and `country` (two capital letters, or empty)
+- `greenhouse`, `lever`, `ashby` and `rippling`: also `company` and `board`
+- `smartrecruiters`: also `company`, `board` and `country`
+- `workday`: also `company`, `board` (such as `visa.wd5/Visa`) and `search`
+- `oracle`: also `company`, `board` (such as `jpmc.fa/CX_1001`) and `country`
+- `eightfold`: also `company`, `board`, `country` and `search`
+- `himalayas` and `amazon`: also `queries` (1 to 5) and `country` (two capital letters, or empty)

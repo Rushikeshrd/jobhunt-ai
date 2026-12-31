@@ -6,7 +6,22 @@ const TEXT_FILTERS = [
   { name: 'company', label: 'Company' },
   { name: 'location', label: 'Location' },
 ]
+/** Old jobs are hidden unless the user asks for them. RECENT_DAYS in the backend is the same. */
+export const DEFAULT_POSTED = '30'
+
 const CHOICES = [
+  {
+    name: 'posted_within',
+    label: 'Posted',
+    options: [
+      [DEFAULT_POSTED, 'Last 30 days'],
+      ['1', 'Last 24 hours'],
+      ['7', 'Last 7 days'],
+      ['14', 'Last 14 days'],
+      ['90', 'Last 90 days'],
+      ['any', 'Any time'],
+    ],
+  },
   {
     name: 'max_experience',
     label: 'Experience needed',

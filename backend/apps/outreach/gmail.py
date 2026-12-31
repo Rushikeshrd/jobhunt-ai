@@ -43,17 +43,20 @@ def status(user):
         "connected": bool(account and account.encrypted_token and not account.needs_reconnect),
         "needs_reconnect": bool(account and account.needs_reconnect),
         "email": account.email if account else "",
+        "can_read": bool(account and account.can_read),
     }
 
 
-def start_connection(user):
-    """Return Google's sign-in address. The state is random, short-lived and used once."""
+def start_connection(user, read=False):
+    """`read` also asks to read mail, for job alerts. Reconnecting asks again for what was allowed before.
+
+    Return Google's sign-in address. The state is random, short-lived and used once."""
     client = require_client()
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
-    GmailAccount.objects.update_or_create(
+    account, _ = GmailAccount.objects.update_or_create(
         owner=user, defaults={"pending_state": state, "pending_verifier": verifier, "pending_since": timezone.now()}
     )
-    return client.authorization_url(state, verifier)
+    return client.authorization_url(state, verifier, read=read or account.can_read)
 
 
 def finish_connection(user, state, code):
@@ -77,6 +80,7 @@ def finish_connection(user, state, code):
     account.email = grant.email
     account.encrypted_token = _cipher().encrypt(grant.refresh_token.encode()).decode()
     account.needs_reconnect = False
+    account.can_read = grant.can_read
     account.save()
     return account
 
